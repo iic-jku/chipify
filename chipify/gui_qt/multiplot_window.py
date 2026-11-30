@@ -288,18 +288,11 @@ class PlotCell(QFrame):
         xy = xy_axis_options(self.mode_combo.currentText(), df, stim,
                              derived_cols or [])
 
-        signals = ["All Signals"]
-        for test in stim.tests:
-            for an in getattr(test, "analyses", []) or []:
-                if an.kind == "transient":
-                    for s in an.signals:
-                        if s not in signals:
-                            signals.append(s)
-        # Transient-equation results are plottable signals too.
-        for eq in _eq_svc.transient_equations(stim):
-            name = (eq.get("name") or "").strip()
-            if name and name not in signals:
-                signals.append(name)
+        # The selected view's signals, from the Plots tab's helper (transient
+        # adds its equation results). This list was always the transient one,
+        # so a DC sweep, Bode or noise cell could only draw "All Signals".
+        kind = _tl.kind_for_label(self.kind_combo.currentText())
+        signals = ["All Signals"] + _tl.list_kind_signals(stim, kind)
 
         self._set(self.param_combo, params)
         self._set(self.group_combo, ["None"] + sweep_params)

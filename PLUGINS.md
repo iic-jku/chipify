@@ -522,7 +522,7 @@ The `context` object handed to every TabPlugin call is the **only supported way*
 | `history_runs()` | Run labels, newest first (same labels as the History dropdown). |
 | `load_run(label)` | DataFrame for one history run, or `None`. |
 | `run_meta(label)` | Sidecar metadata dict (`yaml`, `duration_s`, `global_yield`, …); `{}` when absent. |
-| `analysis_kinds()` | Which of `transient` / `dc` / `ac` have waveform data for the loaded run. |
+| `analysis_kinds()` | Which of `transient` / `dc` / `ac` / `noise` have waveform data for the loaded run. |
 | `waveforms(kind, run_ids=None)` | Combined per-run waveform DataFrame (`run_id` + time/sweep/frequency + signals). Defaults to all valid runs — pass explicit `run_ids` to limit the load. |
 
 ### Environment
@@ -656,7 +656,7 @@ Custom equations (from `settings.json` or `ExpressionPlugin`) append additional 
 | `stim.tests` | `list[Test]` | One `Test` per testbench block in the YAML. |
 | `stim.tests[i].tb_path` | `str` | Testbench identifier (used as column prefix). |
 | `stim.tests[i].value_lst` | `list[Value]` | Measurement specs (`Value.name`, `Value.vmin`, `Value.vtyp`, `Value.vmax`). |
-| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac, `.signals`). |
+| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac/noise, `.signals`). |
 | `stim.tests[i].measure` | `dict[str, str]` | `measure:` expressions from the YAML. |
 
 TabPlugins should prefer `context.specs()` over walking `stim` directly — it returns the same information as a stable, JSON-serializable dict.

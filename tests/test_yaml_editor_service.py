@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import pytest
+from chipify.analyses import SCHEMA_KEY_TO_CLASS
 from chipify.uikit.services.yaml_editor_service import (
     get_params_dict,
     get_tests_dict,
@@ -138,8 +139,7 @@ def _form_state(yaml_data: dict) -> tuple[list, list]:
     """Build (param_vars, test_vars) mirroring an untouched editor form."""
     _, params = get_params_dict(yaml_data)
     _, tests = get_tests_dict(yaml_data)
-    skip = ("values", "measure",
-            "transient_signals", "dc_signals", "ac_signals")
+    skip = ("values", "measure", *SCHEMA_KEY_TO_CLASS)
 
     param_vars = []
     for k, v in params.items():
@@ -170,7 +170,7 @@ def _form_state(yaml_data: dict) -> tuple[list, list]:
         analysis_vars = {
             key: _Var(", ".join(str(s) for s in tb_data.get(key, []))
                       if isinstance(tb_data.get(key), list) else "")
-            for key in ("transient_signals", "dc_signals", "ac_signals")
+            for key in SCHEMA_KEY_TO_CLASS
         }
         test_vars.append({
             "tb_name": _Var(str(tb_name)),
@@ -193,6 +193,26 @@ def _sample_yaml() -> dict:
             },
         },
     }
+
+
+def test_sync_writes_and_removes_noise_signals() -> None:
+    """The editor's Noise row owns ``noise_signals`` like the other analyses."""
+    data = _sample_yaml()
+    data["tests"]["tb_gain"]["noise_signals"] = ["onoise_spectrum"]
+    pv, tv = _form_state(data)
+    out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
+    assert out["tests"]["tb_gain"]["noise_signals"] == ["onoise_spectrum"]
+    assert [v["orig_name"] for v in tv[0]["values"]] == ["gain", "custom_key"]
+
+    tv[0]["analysis_signals"]["noise_signals"] = _Var(
+        "onoise_spectrum, inoise_spectrum")
+    out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
+    assert out["tests"]["tb_gain"]["noise_signals"] == [
+        "onoise_spectrum", "inoise_spectrum"]
+
+    tv[0]["analysis_signals"]["noise_signals"] = _Var("")
+    out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
+    assert "noise_signals" not in out["tests"]["tb_gain"]
 
 
 def test_sync_preserves_measure_typ_and_unknown_keys() -> None:

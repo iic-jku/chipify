@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Santiago Hofwimmer
 """
-plots_tab.py – Waveform overlays (Transient / DC sweep / Bode / Spectrum).
+plots_tab.py – Waveform overlays (Transient / DC sweep / Bode / Noise / Spectrum).
 
 Reuses the shared, framework-agnostic
 :mod:`chipify.uikit.services.transient_loader` (directory resolution + signal

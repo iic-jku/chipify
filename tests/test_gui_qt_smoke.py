@@ -275,9 +275,9 @@ def test_dashboard_cell_has_kind_and_group_controls(window):
 
         # Every waveform view is selectable, not just transient.
         kinds = [cell.kind_combo.itemText(i) for i in range(cell.kind_combo.count())]
-        assert kinds == ["Transient", "DC Sweep", "Bode", "Spectrum"]
+        assert kinds == ["Transient", "DC Sweep", "Bode", "Noise", "Spectrum"]
 
-        for kind in ("Bode", "Spectrum"):
+        for kind in ("Bode", "Noise", "Spectrum"):
             cell.kind_combo.setCurrentText(kind)
             cell.redraw(*mp.data_snapshot())
             assert cell.canvas.figure.axes
@@ -2227,5 +2227,132 @@ def test_corner_yield_axes_are_the_swept_inputs_in_both_windows(window):
                 assert _items(cell.x_combo) == ["temp", "vdd"]
             else:
                 assert {"gain", "bw", "gain2"} <= set(_items(cell.x_combo))
+    finally:
+        cell.deleteLater()
+
+
+# ── Noise spectrum ────────────────────────────────────────────────────────────
+
+def test_editor_noise_row_loads_and_saves_noise_signals(qt_app, tmp_path, monkeypatch):
+    import yaml as _yaml
+
+    from chipify import settings
+    from chipify.analyses import SCHEMA_KEY_TO_CLASS
+    from chipify.gui_qt.tabs import editor_tab as _et
+    assert [row[0] for row in _et._ANALYSIS_ROWS] == list(SCHEMA_KEY_TO_CLASS)
+
+    monkeypatch.setattr(settings, "IN_DIR", str(tmp_path))
+    ds = tmp_path / "demo.yaml"
+    ds.write_text(
+        "parameters:\n  r: [1000]\n"
+        "tests:\n  rc:\n    noise_signals: [onoise_spectrum]\n"
+        "    onoise_tot:\n      max: 3.0e-06\n",
+        encoding="utf-8",
+    )
+    from chipify.gui_qt.main_window import MainWindow
+    win = MainWindow()
+    try:
+        win.set_active_datasheet("demo.yaml")
+        ed = win.editor_tab
+        (tb,) = ed.test_vars
+        noise = tb["analysis_signals"]["noise_signals"]
+        assert noise.get() == "onoise_spectrum"
+        # The key is the Noise row, not a measurement row.
+        assert [v["name"].get() for v in tb["values"]] == ["onoise_tot"]
+        noise._w.setText("onoise_spectrum, inoise_spectrum")
+        ed._save()
+        reloaded = _yaml.safe_load(ds.read_text())
+        assert reloaded["tests"]["rc"]["noise_signals"] == [
+            "onoise_spectrum", "inoise_spectrum"]
+    finally:
+        win.close()
+
+
+def _noise_results(tmp_path):
+    """Results plus per-run noise CSVs (V/√Hz), as a finished run has them."""
+    import numpy as np
+
+    f = np.logspace(0, 8, 41)
+    for i, r in enumerate((1e3, 1e3, 1e4)):
+        floor = np.sqrt(4 * 1.380649e-23 * 300.15 * r)
+        pd.DataFrame({"frequency": f,
+                      "onoise_spectrum": floor / np.sqrt(1 + (f * 2e-6 * np.pi * r * 1e-3) ** 2),
+                      "inoise_spectrum": np.full_like(f, floor)}).to_csv(
+            tmp_path / f"run_{i:06d}__tb.csv", index=False)
+
+    class _Stim(_FakeStim):
+        def __init__(self):
+            super().__init__()
+            self.params = {"temp": [-40, 27, 100]}
+            self.tests[0].analyses = [type("_An", (), {
+                "kind": "noise",
+                "signals": ["onoise_spectrum", "inoise_spectrum"]})()]
+            self.equations = []
+            self.transient_equations = []
+
+    df = pd.DataFrame({
+        "run_id": [0, 1, 2],
+        "temp": [-40, 27, 100],
+        "gain": [10.0, 10.2, 8.5],
+        "gain_pass": [True, True, False],
+        "global_pass": [True, True, False],
+        "sim_error": ["None"] * 3,
+    })
+    df.attrs["analysis_dirs"] = {"noise": str(tmp_path)}
+    return df, _Stim()
+
+
+def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
+        window, tmp_path, monkeypatch):
+    from chipify.gui_qt.multiplot_window import PlotCell
+    _no_dialogs(monkeypatch, tmp_path)
+
+    df, stim = _noise_results(tmp_path)
+    window.show_results(df, stim, switch_tab=False)
+    pt = window.plots_tab
+    pt.kind_combo.setCurrentText("Noise")
+    pt._on_kind_change()
+    assert pt.btn_latex.isEnabled()
+    assert not pt.window_combo.isVisible()
+    items = [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())]
+    assert items == ["onoise_spectrum", "inoise_spectrum"]
+    for i in range(pt.signal_list.count()):
+        pt.signal_list.item(i).setSelected(pt.signal_list.item(i).text()
+                                           == "onoise_spectrum")
+    _select(pt.group_combo, "temp")
+    pt._redraw()
+    ax = pt.canvas.figure.axes[0]
+    assert (ax.get_xscale(), ax.get_yscale()) == ("log", "log")
+    tab_legend = _legend(pt.canvas)
+    assert tab_legend == ["temp=-40", "temp=27", "temp=100"]
+    pt._export_latex()
+    tex = tmp_path / "latex" / "noise_plot.tex"
+    csv = tex.with_name("noise_plot.csv")
+    from_tab = (tex.read_text(encoding="utf-8"), csv.read_text(encoding="utf-8"))
+    assert _tex_legend(from_tab[0]) == tab_legend
+    assert "ymode=log" in from_tab[0]
+    tex.unlink()
+    csv.unlink()
+
+    cell = PlotCell(window.app_state, window.plot_theme, lambda _c: None)
+    try:
+        _select(cell.mode_combo, "Plots")
+        cell._apply_mode_visibility()
+        cell.kind_combo.setCurrentText("Noise")
+        cell.redraw(*_snapshot(window))
+        # The cell offers the noise signals, not the transient ones.
+        assert [cell.tran_signal_combo.itemText(i)
+                for i in range(cell.tran_signal_combo.count())] == [
+            "All Signals", "onoise_spectrum", "inoise_spectrum"]
+        _select(cell.tran_signal_combo, "onoise_spectrum")
+        cell.redraw(*_snapshot(window))
+        _select(cell.group_combo, "temp")
+        cell.redraw(*_snapshot(window))
+        assert cell._latex_available()
+        assert cell.canvas.figure.axes[0].get_yscale() == "log"
+        assert _legend(cell.canvas) == tab_legend
+        cell._export_latex()
+        assert (tex.read_text(encoding="utf-8"),
+                csv.read_text(encoding="utf-8")) == from_tab
     finally:
         cell.deleteLater()

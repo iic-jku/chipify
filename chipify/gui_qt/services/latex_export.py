@@ -5,7 +5,7 @@ latex_export.py – Qt wiring for the pgfplots/LaTeX exporters.
 Surfaces the framework-agnostic generators in :mod:`chipify.export_latex` to the
 Qt tabs and the dashboard cells, mirroring the legacy CustomTkinter "TeX
 Export" buttons. The histogram distribution, the scatter and the
-transient/DC/Bode overlays each write a ``.csv`` plus a ``.tex`` into
+transient/DC/Bode/noise overlays each write a ``.csv`` plus a ``.tex`` into
 ``OUT_DIR/latex/``; this module owns the directory, the dispatch, and all
 user-facing messaging so the tab methods stay thin.
 """
@@ -19,13 +19,6 @@ from PySide6.QtWidgets import QMessageBox, QWidget
 from chipify import settings
 
 log = logging.getLogger("chipify.gui_qt.latex_export")
-
-#: kind → (overlay generator name, output basename).
-_OVERLAY = {
-    "transient": ("generate_transient_latex_export", "transient"),
-    "dc": ("generate_dc_sweep_latex_export", "dc_sweep"),
-    "ac": ("generate_bode_latex_export", "bode"),
-}
 
 
 def _latex_dir() -> str:
@@ -88,7 +81,7 @@ def export_overlay_latex(
     group_map: dict | None = None,
     group_label: str = "",
 ) -> None:
-    """Write a transient / DC / Bode overlay as pgfplots CSV + .tex.
+    """Write a transient / DC / Bode / noise overlay as pgfplots CSV + .tex.
 
     *group_map* and *group_label* are what the figure was drawn with
     (``transient_loader.run_group_map`` and the Group-by column), so a grouped
@@ -106,8 +99,8 @@ def export_overlay_latex(
 
     from chipify import export_latex
 
-    gen_name, name = _OVERLAY.get(kind, _OVERLAY["transient"])
-    generate = getattr(export_latex, gen_name)
+    generate, name = export_latex.OVERLAY_LATEX_EXPORTS.get(
+        kind, export_latex.OVERLAY_LATEX_EXPORTS["transient"])
     out_dir = _latex_dir()
     try:
         csv_path, tex_path = generate(

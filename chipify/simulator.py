@@ -710,9 +710,11 @@ def _create_analysis_dirs(stim, out_dir, ts: str | None = None) -> dict[str, str
     *ts* is the run's timestamp (``run_store.new_run_ts``), which also names
     its history files.
     """
+    from chipify.analyses import ANALYSIS_KIND_TO_CLASS
+
     sim_timestamp = ts or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     analysis_dirs: dict[str, str] = {}
-    for kind in ("transient", "dc", "ac"):
+    for kind in ANALYSIS_KIND_TO_CLASS:
         if any(
             any(a.kind == kind for a in getattr(t, "analyses", []) or [])
             for t in stim.tests

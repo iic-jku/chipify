@@ -2,8 +2,8 @@
 """
 transient_loader.py – Helpers for loading analysis-result CSV files.
 
-Historically this module was transient-only. It now serves all three analysis
-kinds (transient / dc / ac) via the generic ``resolve_analysis_dir`` and
+Historically this module was transient-only. It now serves every analysis
+kind (transient / dc / ac / noise) via the generic ``resolve_analysis_dir`` and
 ``load_analysis_df`` helpers. The transient-specific wrappers below keep the
 old public API working so callers don't all need updating at once.
 
@@ -35,14 +35,16 @@ log = logging.getLogger("chipify.uikit.services.transient")
 #: what is drawn (``plot_manager.WAVEFORM_DRAWERS``); the analysis kind whose
 #: CSVs it reads is :data:`VIEW_KINDS`.
 KIND_LABELS: dict[str, str] = {"Transient": "transient", "DC Sweep": "dc",
-                               "Bode": "ac", "Spectrum": "spectrum"}
+                               "Bode": "ac", "Noise": "noise",
+                               "Spectrum": "spectrum"}
 
 #: Waveform view -> ``Analysis.kind`` as written on disk and in
 #: ``df.attrs["analysis_dirs"]``. The spectrum is a view of the transient
 #: data, not an analysis of its own: it needs no capture of its own and no
-#: change to the testbench.
+#: change to the testbench. The noise view is the captured ``.noise``
+#: analysis (``noise_signals``), not a spectrum of a transient.
 VIEW_KINDS: dict[str, str] = {"transient": "transient", "dc": "dc", "ac": "ac",
-                              "spectrum": "transient"}
+                              "noise": "noise", "spectrum": "transient"}
 
 
 def view_for_label(label: str) -> str:
@@ -207,7 +209,7 @@ def resolve_analysis_dir(df: pd.DataFrame, out_dir: str | os.PathLike[str],
                          kind: str,
                          meta: dict[str, Any] | None = None) -> str:
     """
-    Find the per-run CSV directory for ``kind`` (transient/dc/ac).
+    Find the per-run CSV directory for ``kind`` (transient/dc/ac/noise).
 
     Strategy (first match wins):
     1. ``df.attrs["analysis_dirs"][kind]`` — set by run_sim when CSVs are written.

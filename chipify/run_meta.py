@@ -178,7 +178,7 @@ def write_meta(
     """
     Write a sidecar .meta.json next to *csv_path*.
 
-    ``analysis_dirs`` maps analysis kind (transient/dc/ac) to the per-run CSV
+    ``analysis_dirs`` maps analysis kind (transient/dc/ac/noise) to the per-run CSV
     directory of this run, so the GUI can resolve waveform data for any kind
     when a history run is re-loaded. ``tran_dir`` is the legacy
     transient-only alias. Both are written relative to the run's output root

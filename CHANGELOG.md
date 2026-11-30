@@ -37,8 +37,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (the save icon) with *Image (PNG, SVG, …)* for any plot and *TeX* where the
   matching main-window tab has it (histogram, scatter, transient, DC sweep,
   Bode). Before, a dashboard plot could not be exported at all.
+- **Noise spectrum**: `noise_signals:` under a testbench captures the
+  spectral densities of its `.noise` analysis, and a *Noise* view in the Plots
+  tab and the Multi-plot dashboard, a `type: noise` plot in `reports:` (PNG,
+  SVG, PDF, `latex`) and the TeX button draw them log-log in V/√Hz, grouped
+  like the other overlays. On ngspice name vectors of the `noise1` plot, for
+  example `onoise_spectrum`, `inoise_spectrum` or `onoise_<device>`; the
+  integrated totals (`onoise_total`, current plot after `noise`) stay scalar
+  measurements captured by the testbench as before. On VACASK name `onoise`,
+  `n(<instance>)` or `gain`: VACASK writes power densities (V²/Hz) and the
+  power gain, which are stored as their square roots, so the CSVs of both
+  engines are in V/√Hz. The Datasheet Editor has a *Noise* row per testbench.
 
 ### Fixed
+- The Multi-plot dashboard's *Signal* selector listed the transient signals
+  in every waveform view, so a DC sweep or Bode cell could only draw "All
+  Signals". It now lists the selected view's signals, as the Plots tab does.
 - The TeX export of a grouped transient, DC sweep or Bode plot ignored the
   grouping: the curves were coloured by run index or signal and the legend had
   no group entries, while the figure was coloured by the group value. The

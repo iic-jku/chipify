@@ -87,8 +87,8 @@ class Test:
         # simulator.generate_templates() before the sweep starts.
         self.template_str: str = ""
         # One Analysis instance per kind captured from this testbench.
-        # Populated by schema.validate_datasheet() from transient_signals /
-        # dc_signals / ac_signals YAML keys.
+        # Populated by schema.validate_datasheet() from the transient_signals /
+        # dc_signals / ac_signals / noise_signals YAML keys.
         from chipify.analyses import Analysis  # local import: avoid cycle
         self.analyses: list[Analysis] = []
         self.measure: dict[str, str] = {}

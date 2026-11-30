@@ -267,7 +267,7 @@ def sync_form_to_yaml(
     The tests section is merged, not rebuilt: keys the form does not edit
     (``measure:`` blocks, ``typ:`` values, anything user-defined) are
     preserved. Only the keys the form actually owns — testbench names,
-    min/max bounds, and the three ``*_signals`` lists — are rewritten.
+    min/max bounds, and the ``*_signals`` lists — are rewritten.
 
     Parameters
     ----------
@@ -345,13 +345,15 @@ def sync_form_to_yaml(
             dict(orig_content) if isinstance(orig_content, dict) else {}
         )
 
-        # Analysis signal lists (transient / dc / ac). The new
-        # ``analysis_signals`` dict carries all three; ``tran_signals`` is the
-        # legacy alias still set by the form for back-compat. An emptied form
-        # field removes the corresponding key.
+        # Analysis signal lists (transient / dc / ac / noise), one per
+        # ``analyses.SCHEMA_KEY_TO_CLASS`` key. The new ``analysis_signals``
+        # dict carries them all; ``tran_signals`` is the legacy alias still set
+        # by the form for back-compat. An emptied form field removes the
+        # corresponding key.
         analysis_vars = t_dict.get("analysis_signals")
         if isinstance(analysis_vars, dict):
-            for yaml_key in ("transient_signals", "dc_signals", "ac_signals"):
+            from chipify.analyses import SCHEMA_KEY_TO_CLASS
+            for yaml_key in SCHEMA_KEY_TO_CLASS:
                 var = analysis_vars.get(yaml_key)
                 if var is None:
                     continue

@@ -597,6 +597,7 @@ class PlotManager:
         no_files_msg: str,
         time_autoscale: bool = False,
         x_log: bool = False,
+        y_log: bool = False,
         pass_map: dict | None = None,
         bg_color: str = "#1a1a1a",
         equations: list | None = None,
@@ -608,7 +609,8 @@ class PlotManager:
     ) -> dict:
         """
         Overlay per-run curves from CSV files. Internal helper shared by
-        ``draw_transient_plot``, ``draw_dc_sweep`` and ``draw_spectrum_plot``.
+        ``draw_transient_plot``, ``draw_dc_sweep``, ``draw_noise_plot`` and
+        ``draw_spectrum_plot``.
         The Bode plot uses its own implementation because it needs two stacked
         subplots.
 
@@ -751,6 +753,8 @@ class PlotManager:
         ax.set_ylabel(y_label, color=fg)
         if x_log:
             ax.set_xscale("log")
+        if y_log:
+            ax.set_yscale("log")
         n_runs_drawn = len({rid for rid, _ in matched})
         ax.set_title(
             f"{title_prefix} — {n_runs_drawn} run(s) × {len(signals)} signal(s)"
@@ -838,6 +842,45 @@ class PlotManager:
             time_autoscale=False,
             pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
             group_map=group_map, group_label=group_label,
+        )
+
+    @staticmethod
+    def draw_noise_plot(
+        fig,
+        canvas,
+        noise_dir: str,
+        run_ids: list,
+        signals: list,
+        *,
+        pass_map: dict | None = None,
+        bg_color: str = "#1a1a1a",
+        equations: list | None = None,
+        theme=None,
+        group_map: dict | None = None,
+        group_label: str = "",
+    ) -> dict:
+        """Overlay the noise spectral densities of a ``.noise`` analysis.
+
+        Reads the per-run CSVs ``NoiseAnalysis`` writes from ``noise_signals``
+        (frequency plus one column per signal, in V/√Hz whichever engine ran)
+        and draws them log-log, the usual form of a noise spectrum: a 1/f
+        corner and a white floor are straight lines there.
+        """
+        return PlotManager._draw_xy_overlay(
+            fig, canvas, noise_dir, run_ids, signals,
+            x_col="frequency",
+            x_axis_label="Frequency (Hz)",
+            title_prefix="Noise Spectrum",
+            empty_msg=("No noise data.\nRun a simulation with "
+                       "noise_signals defined,\n"
+                       "then select signals and click Refresh."),
+            no_files_msg=("No noise CSV files found for the selected runs.\n"
+                          "The simulation may not have used noise_signals, "
+                          "or the files have been removed."),
+            time_autoscale=False, x_log=True, y_log=True,
+            pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
+            group_map=group_map, group_label=group_label,
+            y_label="Noise density (V/√Hz)",
         )
 
     @staticmethod
@@ -1072,5 +1115,6 @@ WAVEFORM_DRAWERS = {
     "transient": PlotManager.draw_transient_plot,
     "dc": PlotManager.draw_dc_sweep,
     "ac": PlotManager.draw_bode_plot,
+    "noise": PlotManager.draw_noise_plot,
     "spectrum": PlotManager.draw_spectrum_plot,
 }

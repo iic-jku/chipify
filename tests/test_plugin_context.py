@@ -213,6 +213,23 @@ def test_waveforms_loads_per_run_csvs(tmp_path, monkeypatch) -> None:
     assert ctx.waveforms("ac").empty
 
 
+def test_noise_waveforms_reach_plugins(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "OUT_DIR", str(tmp_path))
+    adir = tmp_path / "analysis_data" / "noise" / "20261124_120000"
+    adir.mkdir(parents=True)
+    pd.DataFrame({"frequency": [1.0, 10.0],
+                  "onoise_spectrum": [1.3e-8, 1.3e-8]}).to_csv(
+        adir / "run_000000__tb_gain.csv", index=False)
+
+    state = AppState()
+    state.current_df = _result_df()
+    ctx = _make_ctx(state)
+
+    assert ctx.analysis_kinds() == ["noise"]
+    wf = ctx.waveforms("noise")
+    assert list(wf.columns) == ["run_id", "frequency", "onoise_spectrum"]
+
+
 # ── events / threading bridge ─────────────────────────────────────────────────
 
 def test_subscribe_data_changed_swallows_plugin_errors() -> None:

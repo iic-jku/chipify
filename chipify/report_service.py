@@ -105,7 +105,7 @@ def _new_figure(figsize=None):
 
 
 def _render_waveform(spec: PlotSpec, df, stim, out_root, theme, figsize=None):
-    """Draw one transient / dc / bode / spectrum overlay.
+    """Draw one transient / dc / bode / noise / spectrum overlay.
 
     Returns ``(fig, latex_callable)``, the callable ``None`` for a type without
     a pgfplots generator.
@@ -144,11 +144,7 @@ def _render_waveform(spec: PlotSpec, df, stim, out_root, theme, figsize=None):
 
     def _latex(dest: Path, stem: str):
         from chipify import export_latex
-        gen = {
-            "transient": export_latex.generate_transient_latex_export,
-            "dc": export_latex.generate_dc_sweep_latex_export,
-            "ac": export_latex.generate_bode_latex_export,
-        }[kind]
+        gen, _default_stem = export_latex.OVERLAY_LATEX_EXPORTS[kind]
         return gen(str(dest), stem, adir, run_ids, signals, equations,
                    group_map=_tl.run_group_map(df, group_col),
                    group_label=group_col)

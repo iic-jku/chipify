@@ -32,7 +32,7 @@ class PlotType:
     optional: tuple[str, ...] = ()
     #: ``PlotManager.draw_adv_plot`` mode this maps to (advanced plots only).
     adv_mode: str = ""
-    #: Analysis kind for waveform overlays ("transient" / "dc" / "ac").
+    #: Analysis kind for waveform overlays ("transient" / "dc" / "ac" / "noise").
     kind: str = ""
     #: Waveform view drawn from that kind's CSVs, when it is not the kind
     #: itself (``plot_manager.WAVEFORM_DRAWERS``): ``spectrum`` reads transient.
@@ -87,6 +87,11 @@ PLOT_TYPES: dict[str, PlotType] = {
     "bode": PlotType(
         "bode", optional=("signals", "group", "runs"),
         kind="ac", supports_latex=True,
+    ),
+    # The captured .noise analysis (noise_signals), log-log in V/√Hz.
+    "noise": PlotType(
+        "noise", optional=("signals", "group", "runs"),
+        kind="noise", supports_latex=True,
     ),
     # FFT of the transient waveforms (chipify.spectrum). No pgfplots generator:
     # the TeX overlay exporters write the captured CSVs, not a spectrum.

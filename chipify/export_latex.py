@@ -265,9 +265,14 @@ def _write_overlay_tex(
     xlabel: str,
     ylabel: str,
     xmode: str = "normal",
+    ymode: str = "normal",
     title_prefix: str = "Overlay",
 ) -> str:
-    """Emit a single-axis pgfplots overlay styled like chipify's GUI plot."""
+    """Emit a single-axis pgfplots overlay styled like chipify's GUI plot.
+
+    A ``log`` *xmode* / *ymode* keeps pgfplots' own ``10^n`` tick labels: the
+    fixed-point label style of a linear axis would print 1e-9 as 0.000.
+    """
     tex_filename = f"{name}_plot.tex"
     title = _overlay_title(title_prefix, series_keys, styles.group)
 
@@ -282,7 +287,13 @@ def _write_overlay_tex(
         )
 
     plot_block = "\n".join(styles.legend_lines + addplots)
-    xmode_line = f"    xmode={xmode},\n" if xmode and xmode != "normal" else ""
+    axis_lines = ""
+    for axis, mode, precision in (("x", xmode, 3), ("y", ymode, 4)):
+        if mode and mode != "normal":
+            axis_lines += f"    {axis}mode={mode},\n"
+        else:
+            axis_lines += (f"    {axis} tick label style={{/pgf/number format/.cd,"
+                           f" fixed, precision={precision}}},\n")
     color_block = _emit_color_defs(styles.color_defs)
 
     tex_content = (
@@ -295,12 +306,10 @@ def _write_overlay_tex(
         f"    title={{{title}}},\n"
         f"    xlabel={{{xlabel}}},\n"
         f"    ylabel={{{ylabel}}},\n"
-        f"{xmode_line}"
         "    scale only axis, width=10cm, height=6cm,\n"
         "    grid=major, grid style={solid, gray!20},\n"
         "    scaled x ticks=false, scaled y ticks=false,\n"
-        "    x tick label style={/pgf/number format/.cd, fixed, precision=3},\n"
-        "    y tick label style={/pgf/number format/.cd, fixed, precision=4},\n"
+        f"{axis_lines}"
         "    legend cell align={left},\n"
         "    legend style={\n"
         "        align=left, fill=white, draw=black!30, rounded corners=1pt,\n"
@@ -418,6 +427,48 @@ def generate_dc_sweep_latex_export(
     return csv_path, tex_path
 
 
+def generate_noise_latex_export(
+    out_dir: str,
+    name: str,
+    noise_dir: str,
+    run_ids: list[str],
+    signals: list[str],
+    equations: list | None = None,
+    group_map: dict | None = None,
+    group_label: str = "",
+) -> tuple[str, str]:
+    """Export a noise-spectrum overlay (frequency vs V/√Hz, log-log) as CSV +
+    pgfplots .tex, grouped as in :func:`generate_transient_latex_export`."""
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    run_files = _collect_run_files(noise_dir, run_ids)
+
+    def y_for(df, sig):
+        if sig in df.columns:
+            return [("", df[sig])]
+        return []
+
+    table, series_keys, series_x = _build_xy_table(
+        run_files, signals, x_col="frequency",
+        y_columns_for_signal=y_for, equations=equations,
+    )
+    if table.empty or not series_keys:
+        raise ValueError("No noise data available for the current selection.")
+
+    csv_filename = f"{name}_plot.csv"
+    csv_path = Path(out_dir) / csv_filename
+    table.to_csv(csv_path, index=False)
+    styles = _chipify_curve_styles(series_keys, signals,
+                                   [rid for rid, _ in run_files],
+                                   group_map, group_label)
+    tex_path = _write_overlay_tex(
+        out_dir, name, csv_filename, series_keys, series_x, styles,
+        xlabel="Frequency (Hz)", ylabel=r"Noise density (V/$\sqrt{\mathrm{Hz}}$)",
+        xmode="log", ymode="log",
+        title_prefix="Noise Spectrum",
+    )
+    return csv_path, tex_path
+
+
 def generate_bode_latex_export(
     out_dir: str,
     name: str,
@@ -522,6 +573,17 @@ def generate_bode_latex_export(
     tex_path = Path(out_dir) / tex_filename
     tex_path.write_text(tex_content, encoding="utf-8")
     return csv_path, tex_path
+
+
+#: Analysis kind -> ``(overlay generator, default file stem)``. The one table
+#: behind the Plots tab's and the dashboard cell's TeX export and the report's
+#: ``latex`` format, as ``plot_manager.WAVEFORM_DRAWERS`` is for the figures.
+OVERLAY_LATEX_EXPORTS = {
+    "transient": (generate_transient_latex_export, "transient"),
+    "dc": (generate_dc_sweep_latex_export, "dc_sweep"),
+    "ac": (generate_bode_latex_export, "bode"),
+    "noise": (generate_noise_latex_export, "noise"),
+}
 
 
 # ── Scatter (shmoo) plot ──────────────────────────────────────────────────────

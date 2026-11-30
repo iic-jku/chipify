@@ -40,18 +40,22 @@ from PySide6.QtWidgets import (
 )
 
 from chipify import settings
+from chipify.analyses import SCHEMA_KEY_TO_CLASS
 from chipify.uikit.services import yaml_editor_service as _ye
 from chipify.uikit.widgets.yaml_dumper import ChipifyDumper, QuotedString, register
 from chipify.gui_qt.widgets.helpers import autoclose_combo, deferred
 
 log = logging.getLogger("chipify.gui_qt.tabs.editor")
 
-_SKIP_KEYS = ("values", "measure", "engine", "source",
-              "transient_signals", "dc_signals", "ac_signals")
+_SKIP_KEYS = ("values", "measure", "engine", "source", *SCHEMA_KEY_TO_CLASS)
+#: One form row per ``analyses.SCHEMA_KEY_TO_CLASS`` key (a test keeps the two
+#: in step): YAML key, label, placeholder.
 _ANALYSIS_ROWS = (
     ("transient_signals", "Transient", "e.g.  v(out), v(in), i(vdd)"),
     ("dc_signals", "DC Sweep", "e.g.  i(vdd), v(out)"),
     ("ac_signals", "AC / Bode", "e.g.  v(out), v(in)"),
+    ("noise_signals", "Noise",
+     "e.g.  onoise_spectrum, inoise_spectrum (VACASK: onoise, n(r1))"),
 )
 #: A view snapshot that equals nothing, so an editor without one counts as unsaved.
 _UNKNOWN = object()

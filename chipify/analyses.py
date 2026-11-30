@@ -7,6 +7,7 @@ A ``Test`` may declare zero or more ``Analysis`` instances:
   - ``TransientAnalysis`` – ``.tran`` waveforms
   - ``DCSweepAnalysis``   – ``.dc`` sweep curves
   - ``ACAnalysis``        – ``.ac`` magnitude / phase (Bode)
+  - ``NoiseAnalysis``     – ``.noise`` spectral densities
 
 Each subclass knows:
 
@@ -21,18 +22,21 @@ Per-run CSV layout
   transient: ``time, <sig0>, <sig1>, ...``                  (real)
   dc:        ``sweep, <sig0>, <sig1>, ...``                 (real)
   ac:        ``frequency, <sig0>_mag, <sig0>_phase, ...``   (linear V, degrees)
+  noise:     ``frequency, <sig0>, <sig1>, ...``             (V/√Hz)
 
 VACASK tab layout (single-X column, written by ``write_tab_from_raw``)
 ----------------------------------------------------------------------
   transient: ``time  sig0  sig1  ...``
   dc:        ``sweep sig0  sig1  ...``
   ac:        ``freq  mag0  phase0  mag1  phase1  ...``
+  noise:     ``freq  sig0  sig1  ...``
 
 ngspice tab layout (paired, written by ``wrdata``)
 --------------------------------------------------
   transient: ``time sig0  time sig1  ...``       (2*n_sigs cols)
   dc:        ``sweep sig0 sweep sig1 ...``       (2*n_sigs cols)
   ac:        ``freq mag0  freq phase0  freq mag1 freq phase1 ...`` (4*n_sigs cols)
+  noise:     ``freq sig0  freq sig1  ...``       (2*n_sigs cols)
 
 ``persist_to_csv`` auto-detects which layout the .tab file uses.
 """
@@ -132,7 +136,7 @@ def _lookup_signals(bucket: dict, signals: list[str]) -> list[np.ndarray]:
 # ── Analysis hierarchy ────────────────────────────────────────────────────────
 
 class Analysis(ABC):
-    """One analysis (transient/dc/ac) captured from a testbench."""
+    """One analysis (transient/dc/ac/noise) captured from a testbench."""
 
     kind: str = ""
     x_axis_label: str = ""
@@ -335,10 +339,58 @@ class ACAnalysis(Analysis):
                 pass
 
 
+class NoiseAnalysis(Analysis):
+    """Small-signal noise analysis → noise spectral densities in V/√Hz.
+
+    ngspice's ``noise`` leaves two plots: ``noise1`` with the densities over
+    frequency (``onoise_spectrum``, ``inoise_spectrum`` and one
+    ``onoise_<device>`` per noisy device, in V/√Hz) and ``noise2`` with the
+    integrated totals, which is the current plot afterwards. The capture reads
+    ``noise1``; the totals are scalars, which the testbench captures like any
+    other measurement.
+
+    VACASK writes power densities instead: ``onoise`` and ``n(<instance>)`` in
+    V²/Hz, and ``gain`` as the power gain from the input source. Its values
+    are stored as their square roots, so every noise CSV is in V/√Hz whichever
+    engine wrote it (``gain`` becomes the voltage gain's magnitude).
+    """
+
+    kind = "noise"
+    x_axis_label = "Frequency"
+    csv_x_col = "frequency"
+
+    def jinja_var(self) -> str:
+        return "noise_out_path"
+
+    def ngspice_inject(self) -> str:
+        sigs = " ".join(self.signals)
+        return (
+            "setplot noise1\n"
+            f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
+        )
+
+    def write_tab_from_raw(self, bucket: dict, out_path: str) -> None:
+        x_vec = bucket.get("__x__")
+        if x_vec is None:
+            x_vec = bucket.get("frequency")
+        if x_vec is None:
+            return
+        x_arr = np.asarray(x_vec, dtype=float).real
+        # abs() as VACASK itself does when it sums the contributions: a
+        # Verilog-A noise source may report a negative density to mark a sign
+        # change of its modulation.
+        y_vecs = [np.sqrt(np.abs(np.asarray(v)))
+                  for v in _lookup_signals(bucket, self.signals)]
+        _write_tab_columns(out_path, x_arr, y_vecs)
+
+    persist_to_csv = TransientAnalysis.persist_to_csv  # same layout / handling
+
+
 ANALYSIS_KIND_TO_CLASS: dict[str, type[Analysis]] = {
     "transient": TransientAnalysis,
     "dc":        DCSweepAnalysis,
     "ac":        ACAnalysis,
+    "noise":     NoiseAnalysis,
 }
 
 
@@ -346,4 +398,5 @@ SCHEMA_KEY_TO_CLASS: dict[str, type[Analysis]] = {
     "transient_signals": TransientAnalysis,
     "dc_signals":        DCSweepAnalysis,
     "ac_signals":        ACAnalysis,
+    "noise_signals":     NoiseAnalysis,
 }

@@ -27,6 +27,7 @@ import pandas as pd
 
 from chipify import settings
 from chipify import data_loader as _dl
+from chipify.analyses import ANALYSIS_KIND_TO_CLASS
 from chipify.uikit.services import transient_loader as _tl
 from chipify.uikit.state import AppState
 
@@ -35,7 +36,7 @@ log = logging.getLogger("chipify.plugins.context")
 #: Version of the TabPlugin/PluginContext API contract.
 PLUGIN_API_VERSION = "1"
 
-_ANALYSIS_KINDS = ("transient", "dc", "ac")
+_ANALYSIS_KINDS = tuple(ANALYSIS_KIND_TO_CLASS)
 
 
 def _jsonable(value: Any) -> Any:
@@ -281,7 +282,7 @@ class PluginContext:
     # ── Waveforms ─────────────────────────────────────────────────────────────
 
     def analysis_kinds(self) -> list[str]:
-        """Analysis kinds (transient/dc/ac) with data available for this run."""
+        """Analysis kinds (transient/dc/ac/noise) with data available for this run."""
         df = self._app_state.active_df
         base = df if df is not None else pd.DataFrame()
         return [k for k in _ANALYSIS_KINDS
@@ -289,7 +290,7 @@ class PluginContext:
 
     def waveforms(self, kind: str,
                   run_ids: list[str] | None = None) -> pd.DataFrame:
-        """Combined per-run waveform DataFrame for *kind* (transient/dc/ac).
+        """Combined per-run waveform DataFrame for *kind* (transient/dc/ac/noise).
 
         Columns: ``run_id`` plus the X column (time/sweep/frequency) and the
         captured signals. *run_ids* defaults to every valid run of the

@@ -182,12 +182,17 @@ def _analysis_bucket(vectors: dict, scale: str = "") -> "tuple[str, dict]":
     plot's scale (*scale*, or the first vector), which is the sweep variable of
     a DC sweep. Both readers below go through here, so they classify and label
     a plot identically.
+
+    A noise plot runs over frequency like an AC one; VACASK always writes its
+    total output noise ``onoise`` into it, which no AC plot has.
     """
     xlabel = next((c for c in ("time", "frequency", "freq") if c in vectors), "")
     xlabel = xlabel or scale or next(iter(vectors), "")
     bucket = dict(vectors)
     if xlabel in bucket:
         bucket["__x__"] = bucket[xlabel]
+    if "onoise" in vectors:
+        return "noise", bucket
     return classify_analysis_kind(xlabel), bucket
 
 
