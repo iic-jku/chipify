@@ -339,7 +339,10 @@ class ReportsDialog(QDialog):
         spec.options[key] = value
 
     def _make_field(self, spec: PlotSpec, key: str) -> QWidget:
-        kind = _FIELD_KIND.get(key, "text")
+        # A type's own kinds first: the yield matrix's x/y are swept inputs,
+        # while a scatter's x/y may be any column.
+        kind = (spec.plot_type.option_kinds.get(key)
+                or _FIELD_KIND.get(key, "text"))
         value = spec.options.get(key)
 
         if kind == "bool":
@@ -359,11 +362,12 @@ class ReportsDialog(QDialog):
             return edit
 
         combo = QComboBox()
-        combo.setEditable(kind in ("column", "measurement", "sweep"))
+        combo.setEditable(kind in ("column", "measurement", "sweep", "axis_sweep"))
         items = {
             "column": self._choices.columns,
             "measurement": self._choices.measurements,
             "sweep": ["", *self._choices.sweeps],
+            "axis_sweep": self._choices.sweeps,
             "runs": list(_tl.RUN_MODES),
             "fit": _FIT_CURVES,
             "bins": _BINS,

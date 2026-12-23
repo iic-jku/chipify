@@ -181,10 +181,13 @@ def test_plots_tab_empty_state(window):
     tt._redraw()                              # transient kind, no data
     tt.kind_combo.setCurrentText("DC Sweep")  # exercises the dc plotter path
     tt._redraw()
+    tt.wait_idle()
     tt.kind_combo.setCurrentText("Bode")      # exercises the ac/bode path
     tt._redraw()
+    tt.wait_idle()
     tt.kind_combo.setCurrentText("Spectrum")  # exercises the spectrum path
     tt._redraw()
+    tt.wait_idle()
     assert tt.canvas.figure.axes               # an axes was drawn each time
 
 
@@ -213,13 +216,15 @@ def test_plots_tab_spectrum_view(window, tmp_path):
     pt.kind_combo.setCurrentText("Spectrum")
     pt._on_kind_change()
     assert pt.window_combo.isVisibleTo(pt)
-    # The TeX exporter would write the time-domain CSVs under a spectrum's name.
-    assert not pt.btn_latex.isEnabled()
+    # The spectrum exports its FFTs as TeX, like every other view.
+    assert pt.btn_latex.isEnabled()
     assert [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())] \
         == ["v(out)"]
 
     pt.window_combo.setCurrentIndex(pt.window_combo.findData("blackman_harris"))
     pt._redraw()
+    pt.wait_idle()
+    assert pt.wait_idle()
     ax = pt.canvas.figure.axes[0]
     assert ax.get_xlabel() == "Frequency (Hz)"
     assert "Blackman-Harris" in ax.get_title()
@@ -257,6 +262,7 @@ def test_plots_tab_group_by_offers_swept_parameters(window):
     # Selecting a group must not break the empty-data render path.
     pt.group_combo.setCurrentText("temp")
     pt._redraw()
+    pt.wait_idle()
     assert pt.canvas.figure.axes
 
 
@@ -280,6 +286,7 @@ def test_dashboard_cell_has_kind_and_group_controls(window):
         for kind in ("Bode", "Noise", "Spectrum"):
             cell.kind_combo.setCurrentText(kind)
             cell.redraw(*mp.data_snapshot())
+            cell.wait_idle()
             assert cell.canvas.figure.axes
 
         # A dashboard saved before the rename must still open.
@@ -1833,6 +1840,7 @@ def test_plots_tab_hover_names_the_run_under_the_cursor(window, tmp_path):
     pt.signal_list.clearSelection()
     pt.signal_list.findItems("v(out)", Qt.MatchExactly)[0].setSelected(True)
     pt._redraw()
+    pt.wait_idle()
     assert pt._hover_state is not None and pt._hover_state.line_map
 
     ax = pt.canvas.figure.axes[0]
@@ -1844,6 +1852,7 @@ def test_plots_tab_hover_names_the_run_under_the_cursor(window, tmp_path):
 
     # A redraw drops the tooltip rather than leaving it over erased curves.
     pt._redraw()
+    pt.wait_idle()
     assert pt._hover._bubble.annot is None
 
 
@@ -1858,11 +1867,13 @@ def test_dashboard_cell_hovers_curves_and_points_in_the_right_mode(window, tmp_p
         cell = mp._cells[0]
         cell.mode_combo.setCurrentText("Plots")
         cell.redraw(*mp.data_snapshot())
+        cell.wait_idle()
         assert cell._curve_state() is not None
         assert cell._hover_state() is None          # scatter manager stands down
 
         cell.mode_combo.setCurrentText("Scatter Plot")
         cell.redraw(*mp.data_snapshot())
+        cell.wait_idle()
         assert cell._curve_state() is None          # curve manager stands down
     finally:
         mp.close()
@@ -1928,6 +1939,7 @@ def _cell_scatter(window, x="gain", y="bw", group="None"):
                          (cell.group_combo, group)):
         _select(combo, value)
     cell.redraw(*_snapshot(window))
+    cell.wait_idle()
     return cell
 
 
@@ -2007,10 +2019,13 @@ def test_scatter_tex_export_is_the_same_file_from_both_windows(window, tmp_path,
     finally:
         cell.deleteLater()
 
-    # The other Analytics modes have no pgfplots generator yet.
-    _select(at.mode_combo, "Correlation Heatmap")
-    at._apply_mode_visibility()
-    assert not at.btn_latex.isEnabled()
+    # Every Analytics mode exports TeX now, the distribution plugins included.
+    for mode in ("Corner Yield Matrix", "Correlation Heatmap", "Sensitivity (Tornado)",
+                 "Fail Breakdown (Pie Chart)", "QQ Plot (Normality)",
+                 "ECDF + Spec Limits", "Yield vs Spec Curve"):
+        _select(at.mode_combo, mode)
+        at._apply_mode_visibility()
+        assert at.btn_latex.isEnabled(), mode
 
 
 def _ac_results(tmp_path):
@@ -2073,6 +2088,7 @@ def test_grouped_bode_tex_is_grouped_and_the_same_from_both_windows(
     pt._on_kind_change()
     _select(pt.group_combo, "temp")
     pt._redraw()
+    pt.wait_idle()
     tab_legend = _legend(pt.canvas)
     assert tab_legend == ["temp=-40", "temp=27", "temp=100"]
     pt._export_latex()
@@ -2090,8 +2106,10 @@ def test_grouped_bode_tex_is_grouped_and_the_same_from_both_windows(
         cell._apply_mode_visibility()
         cell.kind_combo.setCurrentText("Bode")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.group_combo, "temp")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         assert _legend(cell.canvas) == tab_legend
         cell._export_latex()
         assert (tex.read_text(encoding="utf-8"),
@@ -2111,15 +2129,14 @@ def test_grouped_histogram_tex_is_grouped_and_the_same_from_both_windows(
                          (h.fit_combo, "Gauss (Normal)"), (h.bins_combo, "Auto")):
         _select(combo, value)
     h._redraw()
-    # The figure's legend also lists the spec limits, which the .tex lacks.
-    tab_groups = [t.get_text().split(" ")[0] for t in _legend_texts(h.canvas)
-                  if t.get_text().startswith("temp=")]
-    assert tab_groups == ["temp=-40", "temp=27", "temp=85"]
+    # The legend lists the groups, then the spec limits — in the .tex too.
+    tab_legend = [t.get_text().split(" ")[0] for t in _legend_texts(h.canvas)]
+    assert tab_legend == ["temp=-40", "temp=27", "temp=85", "Min", "Max"]
     h._export_latex()
     tex = tmp_path / "latex" / "gain_plot.tex"
     csv = tex.with_name("gain_plot.csv")
     from_tab = (tex.read_text(encoding="utf-8"), csv.read_text(encoding="utf-8"))
-    assert [e.split(" ")[0] for e in _tex_legend(from_tab[0])] == tab_groups
+    assert [e.split(" ")[0] for e in _tex_legend(from_tab[0])] == tab_legend
     tex.unlink()
     csv.unlink()
 
@@ -2128,6 +2145,7 @@ def test_grouped_histogram_tex_is_grouped_and_the_same_from_both_windows(
         _select(cell.mode_combo, "Histogram")
         cell._apply_mode_visibility()
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         for combo, value in ((cell.param_combo, "gain"), (cell.group_combo, "temp"),
                              (cell.dist_combo, "Gauss (Normal)"),
                              (cell.bins_combo, "Auto")):
@@ -2158,23 +2176,27 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
     window.show_results(df, stim, switch_tab=False)
     cell = PlotCell(window.app_state, window.plot_theme, lambda _c: None)
     try:
-        # TeX exactly where the matching main-window tab has it.
+        # TeX exactly where the matching main-window tab has it: everywhere.
         for mode, enabled in (("Histogram", True), ("Scatter Plot", True),
-                              ("Corner Yield Matrix", False),
-                              ("Correlation Heatmap", False),
-                              ("Sensitivity (Tornado)", False),
-                              ("Fail Breakdown (Pie Chart)", False),
+                              ("Corner Yield Matrix", True),
+                              ("Correlation Heatmap", True),
+                              ("Sensitivity (Tornado)", True),
+                              ("Fail Breakdown (Pie Chart)", True),
+                              ("QQ Plot (Normality)", True),
                               ("Plots", True)):
             _select(cell.mode_combo, mode)
             cell._apply_mode_visibility()
             assert cell.act_latex.isEnabled() is enabled, mode
         cell.kind_combo.setCurrentText("Spectrum")       # as in the Plots tab
-        assert not cell.act_latex.isEnabled()
+        assert cell.act_latex.isEnabled()
+        assert cell.window_combo.isVisibleTo(cell)      # the FFT window, as there
         cell.kind_combo.setCurrentText("Transient")
         assert cell.act_latex.isEnabled()
+        assert not cell.window_combo.isVisibleTo(cell)
 
         # Plots cell: the transient overlay through the Plots tab's exporter.
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         cell._export_latex()
         assert (tmp_path / "latex" / "transient_plot.tex").exists()
 
@@ -2182,6 +2204,7 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
         _select(cell.mode_combo, "Histogram")
         cell._apply_mode_visibility()
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.param_combo, "gain")
         cell._export_latex()
         assert (tmp_path / "latex" / "gain_plot.tex").exists()
@@ -2193,6 +2216,7 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
             staticmethod(lambda *a, **k: (str(out), "SVG (*.svg)")),
         )
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         cell._export()
         assert out.exists() and out.stat().st_size > 0
     finally:
@@ -2221,6 +2245,7 @@ def test_corner_yield_axes_are_the_swept_inputs_in_both_windows(window):
             _select(cell.mode_combo, mode)
             cell._apply_mode_visibility()
             cell.redraw(*_snapshot(window))
+            cell.wait_idle()
             assert _items(cell.x_combo) == _items(at.x_combo), mode
             assert _items(cell.y_combo) == _items(at.y_combo), mode
             if mode == "Corner Yield Matrix":
@@ -2321,6 +2346,7 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
                                            == "onoise_spectrum")
     _select(pt.group_combo, "temp")
     pt._redraw()
+    pt.wait_idle()
     ax = pt.canvas.figure.axes[0]
     assert (ax.get_xscale(), ax.get_yscale()) == ("log", "log")
     tab_legend = _legend(pt.canvas)
@@ -2340,14 +2366,17 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
         cell._apply_mode_visibility()
         cell.kind_combo.setCurrentText("Noise")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         # The cell offers the noise signals, not the transient ones.
         assert [cell.tran_signal_combo.itemText(i)
                 for i in range(cell.tran_signal_combo.count())] == [
             "All Signals", "onoise_spectrum", "inoise_spectrum"]
         _select(cell.tran_signal_combo, "onoise_spectrum")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.group_combo, "temp")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         assert cell._latex_available()
         assert cell.canvas.figure.axes[0].get_yscale() == "log"
         assert _legend(cell.canvas) == tab_legend

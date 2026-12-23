@@ -68,6 +68,17 @@ def elide_horizontally(widget: QWidget) -> QWidget:
     return widget
 
 
+def hidden_in_shown_window(widget: QWidget) -> bool:
+    """True when *widget*'s window is on screen but the widget is not.
+
+    That is when a redraw can wait until the widget is shown: another tab is
+    current, or the dashboard is behind its own tab. A window that was never
+    shown (the offscreen tests, an embedding) still draws at once.
+    """
+    win = widget.window()
+    return win is not widget and win.isVisible() and not widget.isVisible()
+
+
 def wait_until(predicate: Callable[[], bool], timeout_ms: int = 30000) -> bool:
     """Process Qt events until *predicate* holds; False on timeout.
 

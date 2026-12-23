@@ -57,12 +57,19 @@ Three plot modes ship as built-in PlotPlugins: `"QQ Plot (Normality)"`, `"ECDF +
 
 A plugin may declare `supports_param = True` to receive a measurement selector: the host then shows a measurement dropdown plus an "All measurements" checkbox, and calls `draw(..., param=<name>)` with the selected output column — or `param=None` when everything should be plotted (the built-in distribution plots work this way). Plugins without the attribute keep the plain `draw(fig, ax, valid_df, stim, theme=...)` call.
 
+A plugin may declare `supports_group = True` to be grouped by a swept input: the host shows its *Group by* selector and calls `draw(..., group=<column>)`, or `group=None` when ungrouped. Colour groups with `chipify.palette.category_color(i, n)` over the sorted group values (`chipify.data_loader.sort_group_values`) so they match every other grouped plot.
+
+A plugin may declare `supports_latex = True` and implement `export_latex(out_dir, name, valid_df, stim, **kwargs)`, returning `(csv_path, tex_path)`: the host then enables *TeX Export* for the mode, in the Analytics tab and the dashboard. It gets the rows `draw()` gets, plus `param=` / `group=` when the plugin declares those, and should raise `ValueError` with a message for the user when there is nothing to export. The built-in distribution plots compute their panels once and render them both with matplotlib and as pgfplots `groupplots` (`chipify/plot_plugins/distribution_plots.py`), so the figure and the file cannot disagree; the three are also the report types `qq`, `ecdf` and `yield_vs_spec`.
+
 ### Class attributes
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `name` | `str` | **Yes** | Label shown in the mode selector. Must be unique across all loaded plugins. A user plugin whose `name` matches a built-in mode overrides the built-in. |
 | `api_version` | `str` | No | Plugin API version. Default `"1"`. |
+| `supports_param` | `bool` | No | Receive the measurement selector as `param=`. Default `False`. |
+| `supports_group` | `bool` | No | Receive the *Group by* column as `group=`. Default `False`. |
+| `supports_latex` | `bool` | No | The plugin implements `export_latex()`. Default `False`. |
 
 ### Method
 

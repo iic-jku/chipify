@@ -9,6 +9,7 @@ main window.
 """
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import sys
@@ -163,6 +164,12 @@ def main() -> int:
     # resolution; the title bar and window controls stay available, and the
     # user can un-maximize to the clamped restored size set in MainWindow.
     window.showMaximized()
+    # What exists now (every imported module, the window) lives as long as the
+    # app, yet each full garbage collection walked all of it again: 170 ms
+    # pauses once a large overlay added its artists, felt as hitches while
+    # it was drawn. Frozen, the collector only walks what the session creates.
+    gc.collect()
+    gc.freeze()
     # Window is up — warm the lazily-imported heavy libs in the background so the
     # first distribution plot doesn't pay the deferred import cost interactively.
     _start_import_warmup(log)

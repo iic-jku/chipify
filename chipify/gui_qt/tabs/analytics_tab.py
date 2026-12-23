@@ -29,9 +29,10 @@ from chipify.uikit.services.scatter_hover import HoverState, ScatterHoverManager
 from chipify.uikit.state import AppState
 from chipify.gui_qt.services import canvas_menu
 from chipify.gui_qt.services.throttle import Throttle
-from chipify.gui_qt.widgets.helpers import compact_combo, deferred
+from chipify.gui_qt.widgets.helpers import compact_combo, deferred, hidden_in_shown_window
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
-from chipify.plot_manager import PlotManager, param_plugin_modes, xy_axis_options
+from chipify.plot_manager import (PlotManager, mode_supports_group,
+                                  param_plugin_modes, xy_axis_options)
 
 log = logging.getLogger("chipify.gui_qt.tabs.analytics")
 
@@ -73,7 +74,8 @@ class AnalyticsTab(QWidget):
         )
         self._hover.connect()
 
-        self._throttle = Throttle(self._redraw, app_config.get_live_throttle_ms(), self)
+        self._stale = False
+        self._throttle = Throttle(self._redraw_when_shown, app_config.get_live_throttle_ms(), self)
         self._state.data_changed.connect(self._on_data_changed)
         self._state.on_data_chunk_added.connect(lambda **_k: self._throttle.request())
 
@@ -103,8 +105,9 @@ class AnalyticsTab(QWidget):
         self.group_combo = QComboBox()
         self.group_combo.addItems(["None"])
         self.group_combo.setToolTip(
-            "Colour the points by a swept input parameter (temp, corner, …); "
-            "failing points are then drawn as crosses."
+            "Colour by a swept input parameter (temp, corner, …): the scatter's "
+            "points (failing ones then drawn as crosses), the tornado's bars, "
+            "the distribution plots' curves."
         )
         for _c in (self.x_combo, self.y_combo, self.target_combo, self.group_combo):
             compact_combo(_c)
@@ -156,15 +159,14 @@ class AnalyticsTab(QWidget):
             w.setVisible(xy)
         for w in (self.lbl_target, self.target_combo):
             w.setVisible(tgt)
-        scatter = mode == _SCATTER
         for w in (self.lbl_group, self.group_combo):
-            w.setVisible(scatter)
+            w.setVisible(mode_supports_group(mode))
         self.all_params_check.setVisible(param_mode)
         self.target_combo.setEnabled(not (param_mode and self.all_params_check.isChecked()))
-        # The scatter is the one Analytics mode with a pgfplots generator.
-        self.btn_latex.setEnabled(scatter)
-        self.btn_latex.setToolTip(
-            "" if scatter else "TeX export is available for the scatter plot.")
+        from chipify.export_latex import adv_latex_available
+        latex = adv_latex_available(mode)
+        self.btn_latex.setEnabled(latex)
+        self.btn_latex.setToolTip("" if latex else "This plot has no TeX export.")
 
     def _on_all_params_toggle(self, *_a) -> None:
         self._apply_mode_visibility()
@@ -179,7 +181,23 @@ class AnalyticsTab(QWidget):
 
     def _on_data_changed(self, df=None, stim=None, switch_tab=False, **_kw) -> None:
         self._repopulate_options(df, stim)
-        self._redraw()
+        self._redraw_when_shown()
+
+    def _redraw_when_shown(self, *_a) -> None:
+        """Redraw now if the tab is on screen, else when it is next shown.
+
+        Loading a run or a live chunk used to redraw every tab, the hidden ones
+        included; only the visible one has to keep up.
+        """
+        if hidden_in_shown_window(self):
+            self._stale = True
+        else:
+            self._redraw()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if self._stale:
+            self._redraw()
 
     def _repopulate_options(self, df, stim) -> None:
         if df is None or stim is None:
@@ -214,6 +232,7 @@ class AnalyticsTab(QWidget):
     # ── Rendering ─────────────────────────────────────────────────────────────
 
     def _redraw(self, *_args) -> None:
+        self._stale = False
         df = self._state.active_df
         stim = self._state.current_stim
         if df is None or stim is None:
@@ -269,11 +288,27 @@ class AnalyticsTab(QWidget):
             self.mode_combo.currentText(), self._plot_theme(),
         )
 
+    def _plugin_param(self, mode: str):
+        """The measurement a param-aware plugin draws (None: all of them)."""
+        if mode in param_plugin_modes() and not self.all_params_check.isChecked():
+            target = self.target_combo.currentText()
+            return target if target and target != "-" else None
+        return None
+
     def _export_latex(self) -> None:
-        """Export the drawn scatter as pgfplots CSV + .tex."""
-        from chipify.gui_qt.services.latex_export import export_scatter_latex
-        rows = self._scatter_df if self.mode_combo.currentText() == _SCATTER else None
-        export_scatter_latex(
-            self, rows, self.x_combo.currentText(), self.y_combo.currentText(),
-            self.group_combo.currentText(),
-        )
+        """Export the drawn plot as pgfplots CSV + .tex."""
+        from chipify.gui_qt.services import latex_export as _lx
+        mode = self.mode_combo.currentText()
+        if mode == _SCATTER:
+            # The rows the scatter drew, so the export holds its points.
+            _lx.export_scatter_latex(
+                self, self._scatter_df, self.x_combo.currentText(),
+                self.y_combo.currentText(), self.group_combo.currentText(),
+            )
+            return
+        _lx.export_adv_latex(
+            self, mode, self._state.active_df, self._state.current_stim,
+            x_col=self.x_combo.currentText(), y_col=self.y_combo.currentText(),
+            target=self.target_combo.currentText(),
+            group_col=self.group_combo.currentText() if mode_supports_group(mode) else "",
+            plugin_param=self._plugin_param(mode))

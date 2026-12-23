@@ -266,6 +266,21 @@ def sort_group_values(values: Any) -> list[Any]:
         return sorted(vals, key=str)
 
 
+def spec_limits(stim: Any, name: str) -> tuple[Any, Any]:
+    """``(min, max)`` the datasheet sets for measurement *name*.
+
+    ``None`` for a side without a limit, and for a name the datasheet does not
+    declare (a ``measure:`` expression, an equation). One reader for the
+    histogram, its TeX export and the distribution plots.
+    """
+    for test in getattr(stim, "tests", None) or []:
+        for v in getattr(test, "value_lst", None) or []:
+            if v.name == name:
+                return (getattr(v, "vmin", getattr(v, "min", None)),
+                        getattr(v, "vmax", getattr(v, "max", None)))
+    return None, None
+
+
 def group_column(df: pd.DataFrame, group_col: str | None) -> str:
     """*group_col* when a plot of *df* can colour by it, else ``""``.
 

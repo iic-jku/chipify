@@ -161,6 +161,32 @@ class PlotPlugin:
     #: passes the chosen output name — or ``None`` for "plot everything".
     supports_param: bool = False
 
+    #: Declare True when ``draw`` (and ``export_latex``) accept a ``group=``
+    #: kwarg: the host then shows its "Group by" selector and passes the
+    #: swept input column to colour by — or ``None`` for ungrouped.
+    supports_group: bool = False
+
+    #: Declare True when the plugin implements :meth:`export_latex`: the host
+    #: then offers TeX Export for it, and a report can write it as ``latex``.
+    supports_latex: bool = False
+
+    def export_latex(
+        self,
+        out_dir: str,
+        name: str,
+        valid_df: "pd.DataFrame",
+        stim: Any,
+        **kwargs: Any,
+    ) -> tuple:
+        """Write the plot as pgfplots: return ``(csv_path, tex_path)``.
+
+        Called with the rows ``draw`` gets, plus ``param=`` / ``group=`` when
+        the plugin declares :attr:`supports_param` / :attr:`supports_group`.
+        Raise ``ValueError`` with a message for the user when there is
+        nothing to export. Only called when :attr:`supports_latex` is True.
+        """
+        raise NotImplementedError(f"Plugin {self.name!r} has no TeX export.")
+
     def draw(
         self,
         fig: "Figure",

@@ -21,6 +21,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when the tab is shown, on a worker thread; an imported netlist
   (`source: netlist`), a missing xschem or a PySide6 without QtSvg gets a
   message instead of a picture.
+- **Waveform plots load without freezing the window.** The Plots tab and a
+  dashboard *Plots* cell read the per-run CSVs on a worker thread and draw the
+  curves in batches, so the GUI keeps responding while a large overlay loads
+  (measured on the development machine: the window stopped answering for
+  10 to 40 s while 500 runs loaded; now the longest event-loop pause is
+  about 0.1 s on an idle machine, and a 900-run, 1800-curve overlay is
+  complete in under 3 s). The previous plot stays up until the new data is
+  there, the tab shows "Loading n / N files…" with a *Cancel* button, and
+  changing only the grouping redraws from the data already loaded.
+  *Refresh* reads the files again.
+- **Faster waveform reading.** The CSVs are parsed with a lean reader (about
+  3.5 times faster than before for the short files a sweep writes) and kept
+  in a cache that the Plots tab, the dashboard, the TeX export and the plugin
+  context share; a rewritten file is read again.
+- **TeX export for every plot.** The corner yield matrix, the correlation
+  heatmap, the sensitivity tornado, the fail breakdown (a plain TikZ pie, no
+  extra package), the spectrum and the QQ, ECDF and Yield-vs-Spec plots now
+  export pgfplots `.tex` plus `.csv` from the Analytics tab, the Plots tab,
+  the dashboard cell and `latex` in `reports:`. Each file is built from the
+  same computation as the figure. The distribution plots need
+  `\usepgfplotslibrary{groupplots}`, like the Bode plot.
+- **Grouping for the tornado and the distribution plots.** *Group by* in the
+  Analytics tab and the dashboard cell, and `group:` in `reports:`: the
+  tornado draws one bar per group value for each parameter (the grouping
+  parameter itself is left out), the ECDF and Yield-vs-Spec plots one curve
+  per group (the ECDF legend with each group's yield), the QQ plot one point
+  set and fit per group.
+- **Report types `qq`, `ecdf` and `yield_vs_spec`** for the distribution
+  plots, with optional `param` (one measurement; without it every
+  measurement as a panel grid) and `group`.
+- The dashboard's *Plots* cell has the FFT window selector of the Plots tab
+  for its spectrum, saved with the dashboard.
+- Plot plugins can declare `supports_group` (the host passes `group=`) and
+  `supports_latex` with an `export_latex()` method (see PLUGINS.md).
 - The Datasheet Editor's **New…** dialog can start from an existing datasheet
   instead of the blank template ("Start from"). The new file is a copy of the
   saved datasheet with its comments, equations, reports block and
@@ -35,8 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   -6 dB at its frequency, over a log frequency axis like the Bode plot's; the
   DC level is removed first and not drawn. SPICE time steps are uneven, so the
   waveform is resampled onto an even grid first; for a clean spectrum, bound
-  the step and skip the settling in the testbench's `.tran`. There is no
-  LaTeX export for it yet, and the dashboard cell always uses the Hann window.
+  the step and skip the settling in the testbench's `.tran`.
 - **Grouping in the scatter plot**: a *Group* selector in the Analytics tab and
   in the dashboard's scatter cell, and `group:` on a `type: scatter` plot in
   `reports:`. The points are coloured by the value of a swept parameter
@@ -63,7 +96,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   power gain, which are stored as their square roots, so the CSVs of both
   engines are in V/√Hz. The Datasheet Editor has a *Noise* row per testbench.
 
+### Changed
+- Above 200 curves an overlay's legend sits in the upper right instead of
+  the "best" place: matplotlib's search for it tested every vertex of every
+  curve on each draw (0.7 s at 1800 curves).
+- The waveform values in an overlay's TeX CSV can differ from before in the
+  last digit: the new reader parses exactly, pandas' default parser did not.
+- The time unit of a transient overlay is chosen from all runs, not from the
+  first file's.
+- The Reports dialog offers only swept inputs for a `corner_yield` plot's
+  `x` and `y`, not every column.
+
 ### Fixed
+- A waveform overlay drew at most 500 runs: "First N" with N = 1200 (or a
+  report's `runs: first:1200`) silently drew the first 500. Every selected run
+  is drawn now.
+- The TeX export of a histogram had no spec-limit lines; it now draws the
+  figure's dashed red *Min Spec* / *Max Spec* lines with their legend entries.
+- The TeX export of an ungrouped transient, DC sweep, Bode or noise overlay
+  drew failing runs in the run colour; it now draws them red with a "Failing
+  run" legend entry, as the figure does.
+- Every view redrew on every data change, hidden tabs and a closed dashboard
+  included (the Plots tab re-read its CSVs each time), and the dashboard
+  redrew every cell on every live simulation chunk. Hidden views now redraw
+  when they are shown, and live chunks update the dashboard at most once per
+  live-plot interval and leave its waveform cells alone, as the Plots tab
+  does.
+- The tornado correlated a text sweep parameter (a corner) with the wrong
+  rows when some rows had been left out (an errored testbench): the factor
+  codes were paired by position, not by row.
+- TeX exports stopped pdflatex on `σ` (the QQ plot's axis label); `σ`, `μ`,
+  `µ`, `²`, `√` and `—` in titles and labels are now written as TeX.
 - The Multi-plot dashboard's *Signal* selector listed the transient signals
   in every waveform view, so a DC sweep or Bode cell could only draw "All
   Signals". It now lists the selected view's signals, as the Plots tab does.

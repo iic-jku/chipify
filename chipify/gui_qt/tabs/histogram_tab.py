@@ -27,7 +27,8 @@ from chipify import data_loader as _dl
 from chipify.uikit.services import measurements as _meas
 from chipify.uikit.state import AppState
 from chipify.gui_qt.services.throttle import Throttle
-from chipify.gui_qt.widgets.helpers import compact_combo, deferred, elide_horizontally
+from chipify.gui_qt.widgets.helpers import (compact_combo, deferred, elide_horizontally,
+                                          hidden_in_shown_window)
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
 from chipify.plot_manager import PlotManager
 
@@ -69,7 +70,8 @@ class HistogramTab(QWidget):
         self.ax = self.canvas.figure.add_subplot(111)
         self.canvas.set_background(self._plot_theme()["bg"])
 
-        self._throttle = Throttle(self._redraw, app_config.get_live_throttle_ms(), self)
+        self._stale = False
+        self._throttle = Throttle(self._redraw_when_shown, app_config.get_live_throttle_ms(), self)
         self._state.data_changed.connect(self._on_data_changed)
         self._state.on_data_chunk_added.connect(lambda **_k: self._throttle.request())
 
@@ -144,7 +146,23 @@ class HistogramTab(QWidget):
 
     def _on_data_changed(self, df=None, stim=None, switch_tab=False, **_kw) -> None:
         self._repopulate_options(df, stim)
-        self._redraw()
+        self._redraw_when_shown()
+
+    def _redraw_when_shown(self, *_a) -> None:
+        """Redraw now if the tab is on screen, else when it is next shown.
+
+        Loading a run or a live chunk used to redraw every tab, the hidden ones
+        included; only the visible one has to keep up.
+        """
+        if hidden_in_shown_window(self):
+            self._stale = True
+        else:
+            self._redraw()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if self._stale:
+            self._redraw()
 
     def _repopulate_options(self, df, stim) -> None:
         if df is None or stim is None:
@@ -181,6 +199,7 @@ class HistogramTab(QWidget):
     # ── Rendering ─────────────────────────────────────────────────────────────
 
     def _redraw(self, *_args) -> None:
+        self._stale = False
         df = self._state.active_df
         stim = self._state.current_stim
         param = self.param_combo.currentText()
@@ -229,7 +248,8 @@ class HistogramTab(QWidget):
         bins_text = self.bins_combo.currentText()
         bins = "auto" if bins_text == "Auto" else int(bins_text)
         export_histogram_latex(self, param, data, self.fit_combo.currentText(), bins,
-                               group_series=group_series)
+                               group_series=group_series,
+                               spec_limits=_dl.spec_limits(self._state.current_stim, param))
 
     def _update_kpis(self, df, stim, param: str) -> None:
         data = _dl.plot_rows(df, stim, [param])[param].dropna()
