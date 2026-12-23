@@ -1,6 +1,7 @@
 # Plan: probe nets in the Schematic tab
 
-Status: planned. Against `acf1dbc`; line numbers refer to that commit.
+Status: implemented. Planned against `acf1dbc`; line numbers refer to that commit. Where the code
+differs from the first draft, this text describes the code.
 
 The facts below were checked with xschem 3.4.8RC, ngspice 47 and VACASK 89e888d in
 IIC-OSIC-TOOLS, on the source-follower example and on real testbenches.
@@ -72,13 +73,13 @@ the datasheet, because a sweep of hundreds of runs with every net would be too l
 
 This part also helps signals typed into the editor.
 
-- New engine method `complete_deck(deck, test)`, which by default returns the deck unchanged. It is
+- New engine method `complete_deck(deck, signals)`, which by default returns the deck unchanged. It is
   called on the **rendered** deck, in the worker (`simulator.py:374`, before `--case` keeps its
   copy) and in the netlist export (`netlist_export.py:132`). `_finalize_netlist` is the wrong place,
   because it sees the template: testbenches keep a second control block inside `{% if False %}`. Its
   `save` would count, and the added line would then be the only one in the deck.
-- The export of an older run names only nets which that run recorded, so the file stays the deck
-  that ran.
+- Only nets which the deck's own capture lines name are added. The export of an older run therefore
+  stays the deck that ran.
 - ngspice: if the deck has `save` lines and none of them says `all`, `save v(…)` is added after the
   first `.control`. It names the captured signals of the form `v(net)` that the deck does not save
   yet. Signals written in another form (`vout`, `i(v1)`) are left alone, as today. A deck that lacks
@@ -97,8 +98,9 @@ already (`setplot`, `wrdata`) and names only signals the datasheet asks for.
 ### Nets of a sheet (`engines/xschem.py`)
 
 - `export_svg` passes the area explicitly (xschem's bounding box plus a margin) and returns it.
-- `sheet_nets(testbench, path, …) -> SheetNets` opens the testbench, descends to `path` and returns
-  the net of every wire, pin and label with its position. It uses `_run_xschem_process` and the
+- `sheet_nets(testbench, path, sch, area, …) -> list[NetShape]` opens the testbench, descends to
+  `path` and returns the net of every wire, pin and label with its position in the picture. The area
+  is the exported one: on the descended sheet xschem measures another bounding box. It uses `_run_xschem_process` and the
   private config folder, like the other preview calls.
 - Its Tcl runs inside a `proc`. xschem's own scripts share the global variables: in the probe they
   overwrote one named `path`.
@@ -107,7 +109,7 @@ already (`setplot`, `wrdata`) and names only signals the datasheet asks for.
 
 ### Service (`uikit/services/net_probe.py`, no Qt)
 
-- `net_at(nets, x, y, tolerance)`: the nearest wire or pin, else the label under the point.
+- `net_at(shapes, x, y, tolerance)`: the nearest wire or pin, else the label under the point.
 - `bench_analyses(…)`: which of transient, DC sweep and AC the testbench runs (finding 10). Noise is
   left out, because its vectors are not node voltages.
 - `captured(document, testbench, net)`: the datasheet entries that record a net. It accepts
@@ -139,7 +141,7 @@ already (`setplot`, `wrdata`) and names only signals the datasheet asks for.
 
 ### Editor (`gui_qt/tabs/editor_tab.py`)
 
-- `set_signal(testbench, analysis, signal, on) -> bool` adds or removes an entry of a `*_signals`
+- `set_signal(testbench, kind, net, on) -> bool` adds or removes an entry of a `*_signals`
   list in the document. The change stays unsaved like a typed one, and *Run* saves it
   (`autosave_for_run`, 866).
 - It works in Form and in Raw view. In Raw view the text is written anew from the data, which drops

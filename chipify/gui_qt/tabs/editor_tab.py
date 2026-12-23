@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from chipify import settings
 from chipify.analyses import SCHEMA_KEY_TO_CLASS
+from chipify.uikit.services import net_probe as _probe
 from chipify.uikit.services import yaml_editor_service as _ye
 from chipify.uikit.widgets.yaml_dumper import ChipifyDumper, QuotedString, register
 from chipify.gui_qt.widgets.helpers import autoclose_combo, deferred
@@ -857,6 +858,33 @@ class DatasheetEditorTab(QWidget):
             self._build_form()  # reflect any raw-synced changes
         self._mark_clean()
         self._window.set_status("Datasheet saved.", "#2ecc71")
+        return True
+
+    def set_signal(self, testbench: str, kind: str, net: str, on: bool) -> bool:
+        """Add or remove *net* in the signals *testbench* captures.
+
+        The change stays unsaved, like a typed one; Run saves it. In Raw view
+        the text is written anew from the data, as :meth:`set_document_key`
+        does, so its comments are lost; text that is not valid YAML is left
+        alone. True when the document changed.
+        """
+        raw = self.stack.currentIndex() == 1
+        if raw:
+            try:
+                data = yaml.safe_load(self.raw_editor.toPlainText())
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.critical(self, "YAML Error",
+                                     f"Raw view has invalid YAML:\n{exc}")
+                return False
+            self.current_yaml_data = data if isinstance(data, dict) else {}
+        else:
+            self._sync_to_state()
+        if not _probe.set_signal(self.current_yaml_data, testbench, kind, net, on):
+            return False
+        if raw:
+            self.raw_editor.setPlainText(self._dump())
+        else:
+            self._build_form()
         return True
 
     def window_reapply_equations(self) -> None:

@@ -445,6 +445,7 @@ Unlike the GUI plugin types above, engines are discovered by the **engine regist
 | `stage_extra_files()` | no | Hook to mirror engine-specific support files (compact models, …) into the scratch dir before the sweep. |
 | `run_log_tail(n_lines=25) -> str` | no | Tail of the last run's simulator log, attached to analysis-capture failure notes. |
 | `capture_error(kind) -> str` | no | Why the last run wrote no tab file for analysis `kind` (for example a declared signal missing from the output). Replaces the generic note and the log tail in the capture-failure message. A missing tab fails that testbench's row with `CAPTURE_ERROR` either way. |
+| `complete_deck(deck, signals) -> str` | no | Make the rendered `deck` of one case record `signals`, the testbench's names of every captured signal, for example with an added `save` line. Called in the worker right before `run()` and for a netlist export; the default returns the deck unchanged. |
 
 Engines whose simulator writes SPICE-format `.raw` files can reuse `chipify.engines.rawfile.read_raw_file()` for waveform/scalar extraction (this is what the VACASK engine does).
 

@@ -21,6 +21,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when the tab is shown, on a worker thread; an imported netlist
   (`source: netlist`), a missing xschem or a PySide6 without QtSvg gets a
   message instead of a picture.
+- **Click a net in the Schematic tab to capture and plot it.** Pointing at a
+  wire, pin or label highlights the whole net and shows its name in the
+  simulation (`v(x1.tail)`); a click selects it, also on the other sheets.
+  *Capture* adds it to the testbench's captured signals and *Stop capturing*
+  removes it; the next run records it. A net the loaded run recorded is
+  plotted in a panel below the schematic, over the selected runs, grouped and
+  exported as in the Plots tab; Ctrl+click compares several nets. The names
+  come from xschem's connectivity, so unnamed nets, ports, buses and array
+  instances work too. Nets of schematics that are not simulated cannot be
+  picked.
 - **The Datasheet Editor has a tab bar**: *Sweep Parameters*, *Testbenches*,
   *Equations* and *Reports*, instead of three columns side by side and a
   Reports dialog. Each part gets the full width, so no field is cut off.
@@ -148,6 +158,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to replace the first new parameter.
 
 ### Fixed
+- A captured node voltage that the testbench's own `save` lines leave out made
+  the run fail with `CAPTURE_ERROR`. chipify now adds the missing `save` to the
+  netlist it simulates (ngspice and VACASK; the `.sch` stays as it is). A
+  testbench without a `save`, or with `save all`, is simulated unchanged.
+- Bus bits such as `v(d[3])` and `v(d<1>)` can be captured with ngspice, which
+  needs their names in quotes, and `v(x1.tail)` with VACASK, which calls the
+  node `x1:tail`.
 - *Generate Reports* rendered the `reports:` block the datasheet had when the
   run was loaded, so a block edited and saved since then (also through the
   Reports dialog's *Generate now*) was ignored. It reads the block from the

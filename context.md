@@ -46,7 +46,8 @@ uikit/                      – NO GUI-toolkit imports; unit-testable headlessly
 │   ├── scatter_hover.py    – matplotlib scatter hover/click manager
 │   ├── curve_hover.py      – waveform-curve hover: nearest-curve hit test, blitted tooltip + highlight
 │   ├── netlist_export.py   – per-sample SPICE netlist rendering (pure)
-│   ├── schematic_preview.py – the Schematic tab's testbench list, hierarchy (cached) and SVG export
+│   ├── schematic_preview.py – the Schematic tab's testbench list, hierarchy and nets (cached), SVG export
+│   ├── net_probe.py        – nets picked in the Schematic tab: hit test, datasheet entries, CSV columns
 │   ├── yaml_editor_service.py – get_params_dict, get_tests_dict, ParamForm + param_form_from_yaml /
 │   │                         param_form_to_yaml (parameter rows), sync_form_to_yaml
 │   └── plugin_context.py   – PluginContext facade handed to tab plugins (see PLUGINS.md)
@@ -64,10 +65,12 @@ gui_qt/
 ├── controllers/            – simulation_controller, history_controller (Qt signals, no after())
 ├── workers/sim_worker.py   – QThread worker emitting queued progress/chunk/finished signals
 ├── services/               – throttle, canvas_menu (QMenu), figure_export, latex_export,
-│                             overlay_loader / schematic_loader (worker threads)
+│                             overlay_loader / schematic_loader (worker threads),
+│                             overlay_plot (load, draw and hover of one overlay on a canvas)
 ├── tabs/                   – editor / schematic / measurements / histogram / analytics / plots / equations
 └── widgets/                – settings_dialog, run_annotation_dialog, mpl_canvas, helpers,
-                              param_rows + flow_layout (Sweep Parameters tab), reports_panel
+                              param_rows + flow_layout (Sweep Parameters tab), reports_panel,
+                              probe_panel (waveforms of the nets picked in the Schematic tab)
 ```
 
 Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected and skipped with a warning (`plugin_loader.warn_unsupported_tab_plugins()`).
@@ -90,7 +93,9 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 | `test_measurements_errors.py` | Per-testbench error scoping, ERROR status, `error_rows`, lost-batch rows |
 | `test_curve_hover.py` | Waveform-curve hover: nearest-curve hit test, tooltip text, redraw lifecycle |
 | `test_xschem.py` | xschem netlisting (missing symbols), the preview's SVG export, netlist and hierarchy tree |
-| `test_schematic_preview.py` / `test_schematic_tab.py` | Schematic tab: testbench list, tree cache, when xschem runs, messages, picture and tree |
+| `test_schematic_preview.py` / `test_schematic_tab.py` | Schematic tab: testbench list, tree cache, when xschem runs, messages, picture and tree, picking, capturing and plotting nets |
+| `test_net_probe.py` | Net picking without Qt: hit test, analyses of a testbench, spellings of a signal, CSV columns |
+| `test_complete_deck.py` | The `save` lines chipify adds, quoted bus bits, the `.raw` lookup of node voltages |
 
 ---
 
@@ -126,6 +131,21 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 *   **QtSvg is optional at runtime**: it is in PySide6-Essentials, but some builds lack Qt's SVG library (MSYS2: "DLL load failed"). Only `schematic_tab.svg_classes()` imports it, and the tab shows a message without it; its picture tests skip there.
 *   The SVG is not cached (an export takes about 0.1 s; a `.sch`-keyed cache would miss `.sym` edits). The tree is cached under the stat signature of every schematic in it and the `.sym` beside it; *Refresh* rebuilds it for `xschemrc` or library edits.
 *   **On show and on `QEvent.WindowActivate` the tab asks `schematic_preview.changed`** and redraws only if a file changed. The check runs on the worker: a stat takes 4 to 8 ms on a Docker-mounted project. A failed netlist drops the cached tree, so it is not retried on every window switch. A reload of the same testbench keeps the schematic, the zoom and the open branches.
+
+### Nets in the Schematic tab (`engines/xschem.py`, `uikit/services/net_probe.py`, `gui_qt/tabs/schematic_tab.py`)
+*   **Net names come from xschem's connectivity** (`resolved_net` on the sheet opened from the testbench, `sheet_nets`), never from the `lab=` text of the `.sch`, which can be out of date. The resolved name (`x1.tail`, `net1`) is a net's identity: it is what the simulator calls it and what keeps a selection across sheets.
+*   **The picture's area is explicit.** `export_svg` prints xschem's bounding box plus a margin and returns that area; `sheet_nets` places the wires with it. It cannot be computed on the descended sheet: below the top level xschem fills in some texts and its bounding box differs.
+*   **Tcl for xschem runs inside a `proc`.** xschem's own scripts share the global variables and overwrote one named `path`. `wire_coord` returns nothing for wire 0 (3.4.8RC); `_first_wire` reads it from the file.
+*   **Only nets of the netlist can be captured** (`NetlistNets`): xschem also names the net of an open pin and of a device it left out, and one unknown vector costs a run its whole capture.
+*   **The run's CSV columns are the proof that a net was recorded** (`net_probe.recorded_columns`), not `current_stim`: a loaded run is read with the current datasheet, which lists nets added after it.
+*   Capturing goes through `editor_tab.set_signal`, an unsaved edit like a typed one; *Run* saves it. The Raw view's text is written anew from the data, so its comments are lost.
+*   `load_overlay(testbench=…)` reads one testbench's files: two testbenches can both record `v(out)`.
+
+### Captured signals and the deck's `save` (`complete_deck`)
+*   One `save` in a deck drops every other vector, and `wrdata` writes nothing when one of its vectors is missing. The engine's `complete_deck` therefore adds a `save` for captured nets the deck does not save. A deck without any `save`, or with `save all`, stays byte-identical: a first `save` would drop everything else, and VACASK's `save all` only counts while it stands alone.
+*   It runs on the **rendered** deck (the worker and the netlist export), never on the template: testbenches keep a second control block inside `{% if False %}`, whose `save` would count.
+*   It adds only nets the deck's own capture lines name, so the export of an older run stays the deck that ran.
+*   ngspice takes `<` for a redirection and stops at `v(d[3])`: `analyses.ngspice_vector` quotes such names in every command. VACASK separates levels with a colon and is case-sensitive, which is why a captured net keeps the schematic's case.
 
 ### Safe Expression Evaluation (`expression.py`)
 *   **Never** call Python `eval()`, `exec()`, or `df.eval(engine='python')` directly in user-facing code.
@@ -293,6 +313,7 @@ A declared analysis (`transient/dc/ac_signals`) that produced no waveform CSV is
 *   **All overlay CSV reading goes through `overlay_data`**: `read_waveform_csv` (an `np.loadtxt` fast path, pandas for anything unusual), the process-wide `WaveformCache` (keyed by path, mtime and size; byte-bounded; arrays read-only and shared) and `load_overlay(view, …) -> OverlayData`, which holds the drawn curves after equations and transforms, the time unit and the data limits. The figure (`plot_manager.draw_waveform` / `OverlayPainter`), the TeX export, the report renderer and `transient_loader.load_analysis_df` all read it; never call `pd.read_csv` on waveform files in a drawer again (four copies with different rules existed).
 *   `PlotManager.draw_*_plot` keep their signatures and take `data=`: the GUI passes the `OverlayData` it loaded, everyone else lets the drawer load synchronously. `report_service._render_waveform` loads once and hands the same data to the figure and the TeX.
 *   **The GUI never reads waveform files on its thread.** The Plots tab and the dashboard cell send an `OverlayRequest` (plain values, built on the GUI thread) to the one shared single-thread `QThreadPool` (more threads were slower: the parse holds the GIL often). Each surface's `OverlayLoader` drops a result whose generation is not its newest and stops the worker between files on cancel. The worker must never touch `AppState`, the results frame or a widget. A request equal to the last loaded one redraws from that data (grouping, theme); *Refresh* reloads.
+*   **The request, load, draw, hover and message cycle is `gui_qt/services/overlay_plot.py:OverlayPlot`**, shared by the Plots tab, the dashboard cell and the Schematic tab's probe panel. A surface builds the request from its controls and calls `show`.
 *   **Drawing is batched** (`SlicedOverlayDraw`): `OverlayPainter.setup(fixed_limits=True)` builds the axes with the worker's limits, one `canvas.draw()` renders the empty frame, then each event-loop turn adds ~25 ms of curves with `draw_artist` + `blit`; legend and spines are drawn on top at the end. There is **no full redraw at the end** — that would be the blocking render again — so the curve hover must `adopt_background()` (else its first motion runs a full `canvas.draw()`), and `prepare()` builds its hit index on a worker thread. The painter's artists equal a one-pass draw's (tested), so later full draws (resize, export) give the same figure.
 *   Above 200 curves the overlay legend is placed upper right: `loc="best"` tests every vertex of every curve on each draw.
 *   `gui_qt.app.main` calls `gc.freeze()` after building the window: a full collection walked every module's objects again and took up to 170 ms once a large overlay's artists existed. Do not `gc.unfreeze()` anywhere: it would undo this for the whole process.

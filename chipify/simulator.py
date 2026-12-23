@@ -371,7 +371,9 @@ def _simulate_single_case(params, tests, engine_for,
         # fail this testbench's row — an uncaught exception here would lose
         # the entire worker batch with only a main-process log line.
         try:
-            rendering = render_netlist(test.template_str, render_kwargs)
+            rendering = engine.complete_deck(
+                render_netlist(test.template_str, render_kwargs),
+                [s for an in analyses for s in an.sources])
         except Exception as exc:  # noqa: BLE001
             _fail_test(sample, test,
                        f"{test.tb_path}: TEMPLATE_RENDER_ERROR: {exc}")

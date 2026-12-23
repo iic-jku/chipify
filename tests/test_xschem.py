@@ -8,6 +8,7 @@ signal. The netlists below are what xschem actually wrote in the container.
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -207,13 +208,15 @@ _EMPTY = _SVG.replace("{body}", "")
 
 def _fake_export(svg: str, calls: list):
     class _Process:
-        """Writes *svg* where ``xschem print svg {path} w h`` names, rc 0."""
+        """Writes *svg* and its area where ``chipify_svg {svg} {area} w h m``
+        names them, rc 0."""
 
         def __init__(self, cmd, **kw) -> None:
             calls.append((cmd, kw))
             command = cmd[cmd.index("--command") + 1]
-            Path(command[command.index("{") + 1:command.rindex("}")]).write_text(
-                svg, encoding="utf-8")
+            _script, target, area = re.findall(r"\{(.*?)\}", command)
+            Path(target).write_text(svg, encoding="utf-8")
+            Path(area).write_text("-10.0 -20.5 90 1e2\n", encoding="utf-8")
             self.stdin = io.StringIO()
             self.pid = 4243
             self.returncode = 0
@@ -232,13 +235,15 @@ def test_export_svg_command(tmp_path, monkeypatch, dark) -> None:
     sch = tmp_path / "tb.sch"
     sch.write_text("v {xschem version=3.4.8RC}\n", encoding="utf-8")
     out = tmp_path / "prev" / "tb.svg"
-    xschem_mod.export_svg(sch, out, dark=dark)
+    assert xschem_mod.export_svg(sch, out, dark=dark) == (-10, -20.5, 90, 100)
     (cmd, kw), = calls
     # --svg --plotfile exports the empty default view headless; never use it.
     assert "--svg" not in cmd and "--plotfile" not in cmd
     assert cmd[:3] == ["xschem", "-q", "-x"] and cmd[-1] == str(sch)
     assert cmd[cmd.index("--command") + 1] == (
-        f"xschem print svg {{{out.as_posix()}}} 40000 28000")  # not 0 0: tiny fonts
+        f"source {{{(out.parent / 'print_svg.tcl').as_posix()}}}; "
+        f"chipify_svg {{{out.as_posix()}}} {{{out.with_suffix('.area').as_posix()}}} "
+        f"40000 28000 0.015")                                   # not 0 0: tiny fonts
     tcl = cmd[cmd.index("--tcl") + 1]
     assert tcl.startswith(f"set dark_colorscheme {1 if dark else 0}; ")
     # The user's Open recent list is not the preview's to fill.
@@ -333,3 +338,92 @@ def test_preview_rejects_a_folder_tcl_cannot_quote(tmp_path) -> None:
                  lambda d: xschem_mod.hierarchy_netlist(sch, d / "net")):
         with pytest.raises(ValueError, match="braces"):
             call(tmp_path / "a}b")
+
+
+# ── Nets of a sheet ──────────────────────────────────────────────────────────
+
+def _fake_nets(lines: list[str], calls: list, rc: int = 0):
+    class _Process:
+        """Writes *lines* to the file ``chipify_nets {file} {path}`` names."""
+
+        def __init__(self, cmd, **kw) -> None:
+            command = cmd[cmd.index("--command") + 1]
+            calls.append(command)
+            out = re.findall(r"\{(.*?)\}", command)[1]
+            if lines:
+                Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.stdin = io.StringIO()
+            self.pid = 4244
+            self.returncode = rc
+
+        def poll(self):
+            return self.returncode
+
+    return _Process
+
+
+@pytest.fixture()
+def _sheet(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+    (tmp_path / "tb.sch").write_text("v {}\n", encoding="utf-8")
+    amp = tmp_path / "amp.sch"
+    # A property that looks like a wire, then the first real one.
+    amp.write_text("v {}\nG {}\nT {\nN 9 9 9 9 {no}\n} 0 0 0 0 1 1 {}\n"
+                   "N 10 20 30 20 {lab=a}\nN 30 20 30 40 {lab=a}\n", encoding="utf-8")
+
+    def _run(lines, calls=None, path="x1.x12", area=(0, 0, 100, 70)):
+        monkeypatch.setattr(xschem_mod.subprocess, "Popen",
+                            _fake_nets(lines, calls if calls is not None else []))
+        return xschem_mod.sheet_nets(tmp_path / "tb.sch", path, amp, area, tmp_path / "net")
+    return _run
+
+
+def test_sheet_nets_places_wires_pins_and_labels(_sheet) -> None:
+    calls: list = []
+    shapes = _sheet([
+        "SHEET\t/p/amp.sch",
+        "W\tx1.a\t",                          # wire 0: xschem returns no position
+        "W\tx1.D[1],x1.D[0]\t10 0 10 70",
+        "P\tx1.__UNCONNECTED_PIN__0\t5 5",
+        "P\tGND\t50.5 7",
+        "L\tGND\tInstance: 50 5 60 9",
+        "END"], calls)
+    s = 400                                     # 40000 / 100
+    assert shapes == [
+        xschem_mod.NetShape("wire", ("x1.a",), 10 * s, 20 * s, 30 * s, 20 * s),
+        xschem_mod.NetShape("wire", ("x1.D[1]", "x1.D[0]"), 10 * s, 0, 10 * s, 70 * s),
+        xschem_mod.NetShape("pin", ("GND",), 50.5 * s, 7 * s, 50.5 * s, 7 * s),
+        xschem_mod.NetShape("label", ("GND",), 50 * s, 5 * s, 60 * s, 9 * s)]
+    assert calls[0].endswith("{{x1} {x12}}")
+    # A script for xschem lives in procs: xschem's own share the globals.
+    code = re.sub(r"(?ms)^proc .*?^\}$", "", xschem_mod._NETS_TCL + xschem_mod._SVG_TCL)
+    assert code.strip() == ""
+
+
+def test_sheet_nets_uses_the_scale_that_fits_both_sides(_sheet) -> None:
+    lines = ["SHEET\tamp.sch", "W\ta\t0 0 0 0", "W\tb\t-10 -10 10 90", "END"]
+    wire = _sheet(lines, area=(-10, -10, 10, 90))[1]
+    assert (wire.x2, wire.y2) == (20 * 280, 28000)
+
+
+@pytest.mark.parametrize("lines, message", [
+    (["ERROR\tcannot open instance x12"], "cannot open instance x12"),
+    (["SHEET\t/p/amp.sch", "W\ta\t0 0 1 1"], "could not list"),       # cut short
+    ([], "could not list"),
+    (["SHEET\t/p/other.sch", "END"], "opened other.sch instead of amp.sch"),
+])
+def test_sheet_nets_reports_a_failed_descent(_sheet, lines, message) -> None:
+    with pytest.raises(RuntimeError, match=message):
+        _sheet(lines)
+
+
+def test_netlist_nets_follows_instances() -> None:
+    nets = xschem_mod.NetlistNets(
+        "x1 VDD outp net1 amp\nR1 outp GND 1k m=1\n* R9 ghost 0 1\n"
+        ".control\nplot nowhere\n.endc\n"
+        ".subckt amp vdd out\nM1 out tail\n+ vdd vdd nmos w=1\nx7 tail D[3] inv\n.ends\n"
+        ".subckt inv a y\nR1 a mid 1\n.ends\n")
+    for net in ("outp", "OUTP", "vdd", "net1", "x1.tail", "X1.d[3]", "x1.x7.mid"):
+        assert nets.has(net), net
+    for net in ("ghost", "nowhere", "tail", "x1.mid", "x2.tail", "x1.x7.x8.a"):
+        assert not nets.has(net), net

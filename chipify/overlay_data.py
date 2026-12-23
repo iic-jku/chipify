@@ -158,11 +158,23 @@ def run_id_of(path: Path) -> str:
     return path.name[4:].split("__", 1)[0]
 
 
-def matched_files(adir: str, run_ids: Iterable[str]) -> list[tuple[str, str]]:
+def csv_suffix(testbench: str) -> str:
+    """What follows ``run_<id>`` in the file names of *testbench* (its name in
+    the datasheet)."""
+    return "__" + testbench.replace("/", "__").replace("\\", "__") + ".csv"
+
+
+def csv_name(run_id: str, testbench: str) -> str:
+    """The CSV file of one run of *testbench*."""
+    return f"run_{run_id}{csv_suffix(testbench)}"
+
+
+def matched_files(adir: str, run_ids: Iterable[str],
+                  testbench: str = "") -> list[tuple[str, str]]:
     """``[(run_id, csv path), …]`` of the selected runs, sorted by file name.
 
-    A run has one file per testbench that captured the analysis. Sorted so the
-    figure and the TeX export draw (and stack) the curves in the same order on
+    A run has one file per testbench that captured the analysis; *testbench*
+    (its name in the datasheet) keeps only that one's. Sorted so the figure and the TeX export draw (and stack) the curves in the same order on
     every filesystem.
     """
     if not adir or not Path(adir).is_dir():
@@ -172,6 +184,8 @@ def matched_files(adir: str, run_ids: Iterable[str]) -> list[tuple[str, str]]:
         return []
     out = [(run_id_of(f), str(f)) for f in Path(adir).glob("run_*.csv")]
     out = [(rid, f) for rid, f in out if rid in wanted]
+    if testbench:
+        out = [(rid, f) for rid, f in out if Path(f).name == csv_name(rid, testbench)]
     out.sort(key=lambda rf: Path(rf[1]).name)
     return out
 
@@ -328,6 +342,7 @@ def load_overlay(
     *,
     equations: list[dict[str, str]] | None = None,
     window: str = "",
+    testbench: str = "",
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int], None] | None = None,
     cache: WaveformCache | None = None,
@@ -337,7 +352,8 @@ def load_overlay(
     *view* is a key of :data:`VIEWS`. *equations* are the datasheet's
     ``transient_equations`` (computed per file, a failing one skipped);
     *window* is the spectrum's FFT window (an unknown name raises ValueError
-    before anything is read). *cancel* is polled between files; a cancelled
+    before anything is read). *testbench* leaves out every other testbench's
+    files, whose signals may have the same names. *cancel* is polled between files; a cancelled
     load returns with ``cancelled`` set. *progress* gets ``(done, total)``.
     """
     spec = VIEWS[view]
@@ -346,7 +362,7 @@ def load_overlay(
     data = OverlayData(view=view, signals=signals)
     if view == "spectrum":
         data.window, transform = _spectrum_transform(window)
-    data.files = matched_files(adir, run_ids) if signals else []
+    data.files = matched_files(adir, run_ids, testbench) if signals else []
     cache = cache or CACHE
 
     total = len(data.files)

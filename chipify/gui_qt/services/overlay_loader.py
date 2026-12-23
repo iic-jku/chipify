@@ -53,14 +53,16 @@ class OverlayRequest:
     signals: tuple[str, ...]
     equations: tuple[tuple[str, str], ...] = ()
     window: str = ""
+    #: Only this testbench's files; empty for every testbench's.
+    testbench: str = ""
 
     @classmethod
     def build(cls, view: str, adir: str, run_ids, signals, equations=None,
-              window: str = "") -> "OverlayRequest":
+              window: str = "", testbench: str = "") -> "OverlayRequest":
         eqs = tuple((str(e.get("name", "")), str(e.get("expr", "")))
                     for e in (equations or []))
         return cls(view, str(adir or ""), tuple(run_ids or ()),
-                   tuple(signals or ()), eqs, window if view == "spectrum" else "")
+                   tuple(signals or ()), eqs, window if view == "spectrum" else "", testbench)
 
     @property
     def equation_dicts(self) -> list[dict[str, str]]:
@@ -105,6 +107,7 @@ class _LoadTask(QRunnable):
                 result = overlay_data.load_overlay(
                     req.view, req.adir, list(req.run_ids), list(req.signals),
                     equations=req.equation_dicts, window=req.window,
+                    testbench=req.testbench,
                     cancel=self._cancel.is_set, progress=self._progress)
         except Exception as exc:  # noqa: BLE001 — reported to the surface
             log.debug("Overlay load failed.", exc_info=True)

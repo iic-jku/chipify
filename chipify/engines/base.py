@@ -164,6 +164,16 @@ class BaseSimulator(ABC):
             label=str(getattr(test, "tb_path", "") or ""),
         )
 
+    def complete_deck(self, deck: str, signals: list[str]) -> str:
+        """Optional hook: make the rendered *deck* record *signals*.
+
+        *signals* are the testbench's names of every captured signal. Called on
+        the deck of each case right before ``run()`` (and for a netlist export),
+        because only the rendered deck shows which commands are live: a
+        testbench may keep a second control block inside ``{% if False %}``.
+        """
+        return deck
+
     def stage_extra_files(self) -> None:
         """Optional hook: stage engine-specific files into FAST_TMP before a
         sweep (called once per engine by ``stage_files_to_ram``)."""

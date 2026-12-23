@@ -44,18 +44,16 @@ from chipify import app_config, settings
 from chipify import data_loader as _dl
 from chipify.uikit.services import equation_service as _eq_svc
 from chipify.uikit.services import transient_loader as _tl
-from chipify.uikit.services.curve_hover import CurveHoverManager, CurveHoverState
 from chipify.uikit.services.scatter_hover import HoverState, ScatterHoverManager
 from chipify.uikit.state import AppState
 from chipify import spectrum as _spectrum
 from chipify.gui_qt.services import canvas_menu
-from chipify.gui_qt.services.overlay_draw import SlicedOverlayDraw
-from chipify.gui_qt.services.overlay_loader import OverlayLoader, OverlayRequest
+from chipify.gui_qt.services.overlay_loader import OverlayRequest
+from chipify.gui_qt.services.overlay_plot import OverlayPlot
 from chipify.gui_qt.services.throttle import Throttle
-from chipify.gui_qt.widgets.helpers import compact_combo, deferred, wait_until
+from chipify.gui_qt.widgets.helpers import compact_combo, deferred
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
-from chipify.plot_manager import (OverlayPainter, PlotManager, draw_overlay_message,
-                                  mode_supports_group, overlay_message,
+from chipify.plot_manager import (PlotManager, mode_supports_group,
                                   param_plugin_modes, xy_axis_options)
 
 log = logging.getLogger("chipify.gui_qt.multiplot")
@@ -102,29 +100,25 @@ class PlotCell(QFrame):
         self._remove_cb = remove_cb
         self._sc_plot = None
         self._scatter_df = None
-        self._curve_state_obj: CurveHoverState | None = None
-        self._data = None                       # the last loaded OverlayData
-        self._data_req: OverlayRequest | None = None
-        self._slicer: SlicedOverlayDraw | None = None
-        self._loader = OverlayLoader(self)
-        self._loader.loaded.connect(self._on_loaded)
-        self._loader.failed.connect(self._on_failed)
-        self._loader.progress.connect(self._on_progress)
 
         self._build_ui()
         self.canvas.figure.add_subplot(111)
         self.canvas.set_background(self._plot_theme()["bg"])
-        # Two managers on one canvas: their get_state callbacks are mutually
-        # exclusive on the cell's mode, so only one ever answers a mouse move.
+        # Two hover managers on one canvas, this one and the overlay's: their
+        # state callbacks are mutually exclusive on the cell's mode, so only one
+        # ever answers a mouse move.
         self._hover = ScatterHoverManager(
             self.canvas.canvas, self.canvas.figure,
             get_state=self._hover_state, on_point_click=self._on_point_click,
         )
         self._hover.connect()
-        self._curve_hover = CurveHoverManager(
-            self.canvas.canvas, self.canvas.figure, get_state=self._curve_state,
-        )
-        self._curve_hover.connect()
+        self._plot = OverlayPlot(
+            self.canvas, app_state, plot_theme, self._current_group,
+            active=lambda: self.mode_combo.currentText() == "Plots", parent=self)
+        self._plot.loading.connect(lambda: self.load_label.setText("Loading…"))
+        self._plot.progress.connect(
+            lambda done, total: self.load_label.setText(f"{done}/{total}"))
+        self._plot.idle.connect(lambda: self.load_label.setText(""))
 
     # ── Layout ────────────────────────────────────────────────────────────────
 
@@ -356,13 +350,9 @@ class PlotCell(QFrame):
         self._hover.invalidate()
         if mode != "Plots":
             # A waveform load or draw still running belongs to the old mode.
-            self._loader.cancel()
-            self._stop_drawing()
-            self.load_label.setText("")
-            self._curve_state_obj = None
             # Before the draw, not after: this also covers the except branch
             # below, which replaces the figure with an error message.
-            self._curve_hover.invalidate()
+            self._plot.reset()
 
         try:
             if mode == "Histogram":
@@ -379,7 +369,7 @@ class PlotCell(QFrame):
                 else:
                     canvas.draw_idle()
             elif mode == "Plots":
-                self._draw_waveform(df, stim, theme)
+                self._plot.show(self._waveform_request(stim))
             else:
                 target = self.target_combo.currentText()
                 plugin_param = None
@@ -403,7 +393,8 @@ class PlotCell(QFrame):
     def _waveform_request(self, stim) -> OverlayRequest:
         """What the ``Plots`` cell draws, as an overlay loader request.
 
-        One place for the drawing and the TeX export, so the file holds the
+        Same view labels, signal discovery and run selection as the Plots tab,
+        through the shared helpers, so the two surfaces cannot drift apart. One place for the drawing and the TeX export, so the file holds the
         curves on screen.
         """
         label = self.kind_combo.currentText()
@@ -431,94 +422,14 @@ class PlotCell(QFrame):
         text = self.group_combo.currentText()
         return "" if text in ("", "None") else text
 
-    def _draw_waveform(self, df, stim, theme) -> None:
-        """Overlay one waveform view, optionally grouped, as the Plots tab does.
-
-        Same view labels, signal discovery, grouping and loader, all through
-        the shared helpers so the two surfaces cannot drift apart. The previous
-        plot stays up until the new data arrives.
-        """
-        req = self._waveform_request(stim)
-        if not req.loadable:
-            self._loader.cancel()
-            self.load_label.setText("")
-            self._draw_message(req.view, overlay_message(req.view, None), theme)
-            return
-        if self._data is not None and req == self._data_req:
-            self._loader.cancel()
-            self.load_label.setText("")
-            self._paint(req, self._data)
-            return
-        self._loader.request(req)
-        self.load_label.setText("Loading…")
-
     @property
     def busy(self) -> bool:
         """True while a waveform load or a batched draw is in progress."""
-        return self._loader.busy or (self._slicer is not None and self._slicer.running)
+        return self._plot.busy
 
     def wait_idle(self, timeout_ms: int = 30000) -> bool:
         """Process events until the cell is fully drawn (for tests)."""
-        return wait_until(lambda: not self.busy, timeout_ms)
-
-    def _stop_drawing(self) -> None:
-        if self._slicer is not None:
-            self._slicer.stop()
-            self._slicer = None
-
-    def _draw_message(self, view: str, message: str, theme=None) -> None:
-        theme = theme or self._plot_theme()
-        self._stop_drawing()
-        self._curve_hover.invalidate()
-        draw_overlay_message(self.canvas.figure, self.canvas.canvas, view,
-                             message, theme, theme["bg"])
-        # No curves to hover, but the cell is a waveform cell: the curve
-        # manager answers (with nothing) and the scatter one stands down.
-        self._curve_state_obj = CurveHoverState({}, self._state.active_df,
-                                                self._state.current_stim)
-
-    def _on_progress(self, done: int, total: int) -> None:
-        self.load_label.setText(f"{done}/{total}")
-
-    def _on_loaded(self, req: OverlayRequest, data) -> None:
-        self._data, self._data_req = data, req
-        self.load_label.setText("")
-        if self.mode_combo.currentText() == "Plots":
-            self._paint(req, data)
-
-    def _on_failed(self, req: OverlayRequest, message: str) -> None:
-        self.load_label.setText("")
-        if self.mode_combo.currentText() == "Plots":
-            self._draw_message(req.view,
-                               f"Could not load the waveforms.\n({message})")
-
-    def _paint(self, req: OverlayRequest, data) -> None:
-        message = overlay_message(req.view, data, req.adir, req.run_ids, req.signals)
-        if message:
-            self._draw_message(req.view, message)
-            return
-        theme = self._plot_theme()
-        df = self._state.active_df
-        stim = self._state.current_stim
-        group_col = self._current_group()
-        self._stop_drawing()
-        self._curve_state_obj = None
-        self._curve_hover.invalidate()
-        painter = OverlayPainter(
-            self.canvas.figure, data, theme=theme, bg_color=theme["bg"],
-            pass_map=_tl.run_pass_map(df),
-            group_map=_tl.run_group_map(df, group_col), group_label=group_col,
-        )
-
-        def _done() -> None:
-            self._curve_state_obj = CurveHoverState(painter.line_map, df, stim)
-            self._curve_hover.adopt_background()
-            self._curve_hover.prepare(self._curve_state_obj)
-            self._slicer = None
-
-        self._slicer = SlicedOverlayDraw(self.canvas.canvas, painter,
-                                         on_done=_done, parent=self)
-        self._slicer.start()
+        return self._plot.wait_idle(timeout_ms)
 
     # ── Export ────────────────────────────────────────────────────────────────
 
@@ -579,15 +490,7 @@ class PlotCell(QFrame):
                            if mode_supports_group(mode) else ""),
                 plugin_param=plugin_param)
         else:  # Plots
-            req = self._waveform_request(stim)
-            df = self._state.active_df
-            group_col = self._current_group()
-            _lx.export_overlay_latex(
-                self, req.view, req.adir, list(req.run_ids), list(req.signals),
-                req.equation_dicts,
-                group_map=_tl.run_group_map(df, group_col), group_label=group_col,
-                pass_map=_tl.run_pass_map(df), window=req.window,
-                data=self._data if req == self._data_req else None)
+            self._plot.export_latex(self, self._waveform_request(stim))
 
     # ── Scatter / curve hover ─────────────────────────────────────────────────
 
@@ -601,9 +504,7 @@ class PlotCell(QFrame):
                           self._state.current_stim)
 
     def _curve_state(self):
-        if self.mode_combo.currentText() != "Plots":
-            return None
-        return self._curve_state_obj
+        return self._plot.hover_state()
 
     def _on_point_click(self, row, state, _event) -> None:
         canvas_menu.show_netlist_export_menu(self, state.stim, row, templates_dir="")

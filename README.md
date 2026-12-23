@@ -49,7 +49,7 @@ a plugin system for custom plots, reports, and expressions.
 - **Reports** — export to PDF, Markdown, and LaTeX; PNG/SVG plot exporters.
 - **Pluggable** — add your own plots, reports, expressions, and exporters (see [PLUGINS.md](PLUGINS.md)).
 - **Multi Plot Dashboard** - arrange a selection of plots on a second window.
-- **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic.
+- **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic. Click a net to capture it, and to plot it once a run has recorded it.
 
 ![Multi Plot Dashboard](./doc/images/multi-plot.png)
 

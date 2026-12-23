@@ -65,6 +65,25 @@ def _sanitise_vec_name(name: str) -> str:
     return _RE_SANITISE.sub("_", name).strip("_") or "x"
 
 
+_RE_NODE_VOLTAGE = re.compile(r"""^\s*v\(\s*["']?([^()\s,"']+)["']?\s*\)\s*$""", re.IGNORECASE)
+
+
+def net_of(signal: str) -> str | None:
+    """The net of a signal written ``v(net)``, None for any other form."""
+    m = _RE_NODE_VOLTAGE.match(signal)
+    return m.group(1) if m else None
+
+
+def ngspice_vector(signal: str) -> str:
+    """*signal* as ngspice commands accept it.
+
+    ``v(d[3])`` is a syntax error in ``wrdata`` and ``v(d<1>)`` a redirection;
+    the quoted net name works for both, also in ``save`` and ``mag()``.
+    """
+    net = net_of(signal)
+    return f'"{net}"' if net and re.search(r"[\[\]<>]", net) else signal
+
+
 def _read_tab(tab_path: str) -> pd.DataFrame | None:
     """Read a whitespace-separated .tab file. Returns None on empty / parse error."""
     try:
@@ -102,6 +121,10 @@ def _lookup_signal(bucket: dict, name: str) -> np.ndarray | None:
         f"v({name_lc})",
         f"i({name_lc})",
     )
+    net = net_of(name_lc)
+    if net:
+        # ngspice's spelling: v(x1.tail) is x1:tail in a VACASK .raw.
+        candidates += (net, net.replace(".", ":"))
     for c in candidates:
         if c in bucket:
             return bucket[c]
@@ -193,7 +216,7 @@ class TransientAnalysis(Analysis):
         return "tran_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.sources)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot tran1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
@@ -250,7 +273,7 @@ class DCSweepAnalysis(Analysis):
         return "dc_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.sources)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot dc1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
@@ -285,10 +308,11 @@ class ACAnalysis(Analysis):
         let_names: list[str] = []
         for sig in self.sources:
             safe = _sanitise_vec_name(sig)
+            vec = ngspice_vector(sig)
             mag_v = f"_ac_mag_{safe}"
             ph_v = f"_ac_phase_{safe}"
-            lines.append(f"let {mag_v} = mag({sig})")
-            lines.append(f"let {ph_v} = (180/pi)*ph({sig})")
+            lines.append(f"let {mag_v} = mag({vec})")
+            lines.append(f"let {ph_v} = (180/pi)*ph({vec})")
             let_names.extend([mag_v, ph_v])
         lines.append(f"wrdata {{{{ {self.jinja_var()} }}}} " + " ".join(let_names))
         return "\n".join(lines)
@@ -376,7 +400,7 @@ class NoiseAnalysis(Analysis):
         return "noise_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.sources)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot noise1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"

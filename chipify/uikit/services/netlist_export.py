@@ -31,6 +31,12 @@ def _safe_tb(tb_path: str) -> str:
     return tb_path.replace("/", "__").replace("\\", "__")
 
 
+def engine_name(test) -> str:
+    """*test*'s own ``engine`` when set, else the global ``simulator_engine``."""
+    return str(getattr(test, "engine", None)
+               or app_config.load_config().get("simulator_engine", "ngspice"))
+
+
 def engine_extension(test) -> str:
     """Netlist file extension for *test*'s engine, from the engine registry
     (``.spice`` for ngspice, ``.sim`` for vacask, whatever a plugin engine
@@ -38,9 +44,7 @@ def engine_extension(test) -> str:
     set, otherwise the global ``simulator_engine`` default.
     """
     from chipify.engines import netlist_extension
-    name = getattr(test, "engine", None) or app_config.load_config().get(
-        "simulator_engine", "ngspice")
-    return netlist_extension(str(name))
+    return netlist_extension(engine_name(test))
 
 
 def _candidate_extensions(test) -> tuple[str, ...]:
@@ -129,4 +133,7 @@ def render_netlist_for_row(test, row_dict: dict, run_id: str,
     for an in getattr(test, "analyses", []) or []:
         # Stand-in output paths for the wrdata targets of the original run.
         ctx[an.jinja_var()] = f"run_{run_id}_{an.kind}.tab"
-    return render_netlist(text, ctx)
+    from chipify.engines import get_engine
+    return get_engine(engine_name(test)).complete_deck(
+        render_netlist(text, ctx),
+        [s for an in getattr(test, "analyses", []) or [] for s in an.sources])

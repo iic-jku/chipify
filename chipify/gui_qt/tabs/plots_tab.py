@@ -5,7 +5,7 @@ plots_tab.py – Waveform overlays (Transient / DC sweep / Bode / Noise / Spectr
 Reuses the shared, framework-agnostic
 :mod:`chipify.uikit.services.transient_loader` (directory resolution, signal
 discovery, run selection) and :mod:`chipify.overlay_data` (the CSVs), and draws
-through ``plot_manager.OverlayPainter``. This tab supplies the Qt controls:
+through :mod:`chipify.gui_qt.services.overlay_plot`. This tab supplies the Qt controls:
 waveform view, run-selection mode, a multi-select signal list, and the window
 for the spectrum.
 
@@ -41,14 +41,13 @@ from chipify import data_loader as _dl
 from chipify import settings
 from chipify import spectrum as _spectrum
 from chipify.uikit.services import transient_loader as _tl
-from chipify.uikit.services.curve_hover import CurveHoverManager, CurveHoverState
+from chipify.uikit.services.curve_hover import CurveHoverState
 from chipify.uikit.state import AppState
-from chipify.gui_qt.services.overlay_draw import SlicedOverlayDraw
-from chipify.gui_qt.services.overlay_loader import OverlayLoader, OverlayRequest
+from chipify.gui_qt.services.overlay_loader import OverlayRequest
+from chipify.gui_qt.services.overlay_plot import OverlayPlot
 from chipify.gui_qt.widgets.helpers import (compact_combo, deferred,
-                                          hidden_in_shown_window, wait_until)
+                                          hidden_in_shown_window)
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
-from chipify.plot_manager import OverlayPainter, draw_overlay_message, overlay_message
 
 log = logging.getLogger("chipify.gui_qt.tabs.plots")
 
@@ -74,23 +73,17 @@ class PlotsTab(QWidget):
         super().__init__(parent)
         self._state = app_state
         self._plot_theme = plot_theme
-        self._hover_state: CurveHoverState | None = None
-        self._data = None                         # the last loaded OverlayData
-        self._data_req: OverlayRequest | None = None
-        self._slicer: SlicedOverlayDraw | None = None
         self._stale = False
-
-        self._loader = OverlayLoader(self)
-        self._loader.loaded.connect(self._on_loaded)
-        self._loader.failed.connect(self._on_failed)
-        self._loader.progress.connect(self._on_progress)
 
         self._build_ui()
         self.canvas.set_background(self._plot_theme()["bg"])
-        self._hover = CurveHoverManager(
-            self.canvas.canvas, self.canvas.figure, get_state=self._curve_state,
-        )
-        self._hover.connect()
+        self._plot = OverlayPlot(self.canvas, app_state, plot_theme,
+                                 self._current_group, parent=self)
+        self._plot.loading.connect(
+            lambda: self._set_status("Loading waveforms…", cancellable=True))
+        self._plot.progress.connect(self._on_progress)
+        self._plot.idle.connect(lambda: self._set_status(""))
+        self._hover = self._plot.hover
         self._state.data_changed.connect(self._on_data_changed)
 
     # ── Layout ────────────────────────────────────────────────────────────────
@@ -310,120 +303,40 @@ class PlotsTab(QWidget):
 
     def _export_latex(self) -> None:
         """Export the current overlay selection as pgfplots CSV + .tex."""
-        from chipify.gui_qt.services.latex_export import export_overlay_latex
-        df = self._state.active_df
-        req = self._current_request()
-        group_col = self._current_group()
-        export_overlay_latex(
-            self, req.view, req.adir, list(req.run_ids), list(req.signals),
-            req.equation_dicts,
-            group_map=_tl.run_group_map(df, group_col), group_label=group_col,
-            pass_map=_tl.run_pass_map(df), window=req.window,
-            data=self._data if req == self._data_req else None,
-        )
+        self._plot.export_latex(self, self._current_request())
 
     # ── Loading and drawing ───────────────────────────────────────────────────
 
     @property
     def busy(self) -> bool:
         """True while a load or a batched draw is in progress."""
-        return self._loader.busy or (self._slicer is not None and self._slicer.running)
+        return self._plot.busy
 
     def wait_idle(self, timeout_ms: int = 30000) -> bool:
         """Process events until the overlay is fully drawn (for tests)."""
-        return wait_until(lambda: not self.busy, timeout_ms)
+        return self._plot.wait_idle(timeout_ms)
 
     def _refresh(self, *_a) -> None:
         """Read the waveform files again, then redraw."""
-        self._data = self._data_req = None
+        self._plot.forget()
         self._redraw()
 
     def _cancel_load(self, *_a) -> None:
-        self._loader.cancel()
+        self._plot.cancel()
         self._set_status("Load cancelled.")
 
     def _set_status(self, text: str, cancellable: bool = False) -> None:
         self.status_label.setText(text)
         self.btn_cancel.setVisible(cancellable)
 
-    def _stop_drawing(self) -> None:
-        if self._slicer is not None:
-            self._slicer.stop()
-            self._slicer = None
-
-    def _draw_message(self, view: str, message: str) -> None:
-        theme = self._plot_theme()
-        self._stop_drawing()
-        self._hover_state = None
-        self._hover.invalidate()
-        draw_overlay_message(self.canvas.figure, self.canvas.canvas, view,
-                             message, theme, theme["bg"])
-
     def _redraw(self, *_args) -> None:
         self._stale = False
-        theme = self._plot_theme()
-        self.canvas.set_background(theme["bg"])
-        req = self._current_request()
-        if not req.loadable:
-            self._loader.cancel()
-            self._set_status("")
-            self._draw_message(req.view, overlay_message(req.view, None))
-            return
-        if self._data is not None and req == self._data_req:
-            self._loader.cancel()
-            self._set_status("")
-            self._paint(req, self._data)
-            return
-        # The previous plot stays up (with its hover) until the data is here.
-        self._loader.request(req)
-        self._set_status("Loading waveforms…", cancellable=True)
+        self.canvas.set_background(self._plot_theme()["bg"])
+        self._plot.show(self._current_request())
 
     def _on_progress(self, done: int, total: int) -> None:
         self._set_status(f"Loading {done} / {total} files…", cancellable=True)
 
-    def _on_loaded(self, req: OverlayRequest, data) -> None:
-        self._data, self._data_req = data, req
-        self._set_status("")
-        self._paint(req, data)
-
-    def _on_failed(self, req: OverlayRequest, message: str) -> None:
-        self._set_status("")
-        self._draw_message(req.view, f"Could not load the waveforms.\n({message})")
-
-    def _paint(self, req: OverlayRequest, data) -> None:
-        """Draw *data* in batches; the hover follows once every curve is on."""
-        message = overlay_message(req.view, data, req.adir, req.run_ids, req.signals)
-        if message:
-            self._draw_message(req.view, message)
-            return
-        theme = self._plot_theme()
-        df = self._state.active_df
-        stim = self._state.current_stim
-        group_col = self._current_group()
-        self._stop_drawing()
-        # Every setup starts with fig.clf(), so the previous curves and the
-        # tooltip anchored on them are gone: reset before drawing, and hand the
-        # new curves to the hover manager when they are all drawn.
-        self._hover_state = None
-        self._hover.invalidate()
-        painter = OverlayPainter(
-            self.canvas.figure, data, theme=theme, bg_color=theme["bg"],
-            pass_map=_tl.run_pass_map(df),
-            group_map=_tl.run_group_map(df, group_col), group_label=group_col,
-        )
-
-        def _done() -> None:
-            self._hover_state = CurveHoverState(painter.line_map, df, stim)
-            self._hover.adopt_background()
-            self._hover.prepare(self._hover_state)
-            self._slicer = None
-
-        self._slicer = SlicedOverlayDraw(self.canvas.canvas, painter,
-                                         on_done=_done, parent=self)
-        self._slicer.start()
-
-    # ── Curve hover ───────────────────────────────────────────────────────────
-
-    def _curve_state(self) -> CurveHoverState | None:
-        """The overlay the tooltip describes — cached, this runs per mouse move."""
-        return self._hover_state
+    @property
+    def _hover_state(self) -> CurveHoverState | None:
+        return self._plot.hover_state()

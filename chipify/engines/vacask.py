@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 from pathlib import Path
 
 from chipify import app_config, settings
+from chipify.analyses import net_of
 from chipify.engines.abort import is_aborted
 from chipify.engines.base import BaseSimulator, describe_exit_code, extract_error_line
 from chipify.engines.rawfile import read_raw_file as _read_raw_file
@@ -28,6 +30,11 @@ from chipify.engines.staging import staged_copy_is_stale
 from chipify.engines.xschem import run_xschem, safe_tb_file, safe_tb_path
 
 log = logging.getLogger("chipify.engines.vacask")
+
+
+_RE_CONTROL = re.compile(r"(?m)^[ \t]*control\b.*$")
+_RE_SAVE = re.compile(r"(?m)^[ \t]*save\b([^\n]*)$")
+_RE_SAVED_NODE = re.compile(r"""\bv\(\s*["']?([^()\s,"']+)["']?\s*\)""")
 
 
 # ── ng2vc converter resolution ────────────────────────────────────────────────
@@ -408,6 +415,26 @@ class VacaskSimulator(BaseSimulator):
         # level below where relative paths in the deck were authored.
         return self.resolve_netlist_paths(
             sim_file.read_text(encoding="utf-8"), test)
+
+    def complete_deck(self, deck: str, signals: list[str]) -> str:
+        """Add a ``save`` for captured nets the deck's own ``save`` lines omit.
+
+        ``save all`` records everything only while it stands alone, so a deck
+        with ``all``, ``default`` or ``full`` is left as it is. An unknown node
+        ends the analysis; a net saved under another case is therefore not added
+        again (names are case-sensitive here, unlike the capture's lookup).
+        """
+        saved = " ".join(m.split("//")[0] for m in _RE_SAVE.findall(deck))
+        control = _RE_CONTROL.search(deck)
+        if not saved.strip() or control is None or {"all", "default", "full"} & set(saved.split()):
+            return deck
+        have = {n.lower() for n in _RE_SAVED_NODE.findall(saved)}
+        nets = {n.lower(): n for s in signals
+                if (n := (net_of(s) or "").replace(".", ":")) and n.lower() not in have}
+        if not nets:
+            return deck
+        line = "save " + " ".join(f"v('{n}')" for n in nets.values())
+        return deck[:control.end()] + "\n" + line + deck[control.end():]
 
     def run(self, netlist: str, timeout_sec: float = 10,
             test=None, analysis_tab_paths: dict | None = None) -> tuple:
