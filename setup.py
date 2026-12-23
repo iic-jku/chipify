@@ -34,8 +34,9 @@ setup(
         "tqdm",
         "jinja2",
         "pyyaml",
-        # Qt GUI. Only the Essentials modules are used (QtCore/QtGui/QtWidgets),
-        # so we depend on the smaller PySide6-Essentials meta-package rather than
+        # Qt GUI. Only the Essentials modules are used (QtCore/QtGui/QtWidgets,
+        # and QtSvg/QtSvgWidgets for the schematic preview), so we depend on
+        # the smaller PySide6-Essentials meta-package rather than
         # the full PySide6 (which also drags in PySide6-Addons: QtWebEngine,
         # QtCharts, QtMultimedia, …, none of which chipify imports). It provides
         # the identical `PySide6.*` import namespace. >=6.7 has improved Wayland

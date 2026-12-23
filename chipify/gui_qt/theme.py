@@ -76,6 +76,12 @@ def load_theme_name() -> str:
     return name if name in THEMES else DEFAULT_THEME
 
 
+def is_light(mode: str) -> bool:
+    """True for the light theme: plots and the schematic preview pick their
+    light colours from it, every other theme is dark."""
+    return mode == "light"
+
+
 def plot_theme(mode: str) -> dict[str, str]:
     """Matplotlib palette for *mode* with the stable keys PlotManager expects.
 
@@ -83,14 +89,14 @@ def plot_theme(mode: str) -> dict[str, str]:
     the legacy GUI.
     """
     p = palette(mode)
-    is_light = mode == "light"
+    light = is_light(mode)
     return {
         "bg":          p["mpl_bg"],
         "fg":          p["mpl_fg"],
-        "grid":        "#999999" if is_light else "gray",
+        "grid":        "#999999" if light else "gray",
         "spine":       p["mpl_fg"],
-        "legend_bg":   "#dbdbdb" if is_light else "#2b2b2b",
-        "legend_edge": "#888888" if is_light else "gray",
+        "legend_bg":   "#dbdbdb" if light else "#2b2b2b",
+        "legend_edge": "#888888" if light else "gray",
         "legend_text": p["mpl_fg"],
         "accent":      ACCENT,
     }

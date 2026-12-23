@@ -44,6 +44,7 @@ uikit/                      – NO GUI-toolkit imports; unit-testable headlessly
 │   ├── scatter_hover.py    – matplotlib scatter hover/click manager
 │   ├── curve_hover.py      – waveform-curve hover: nearest-curve hit test, blitted tooltip + highlight
 │   ├── netlist_export.py   – per-sample SPICE netlist rendering (pure)
+│   ├── schematic_preview.py – the Schematic tab's testbench list, hierarchy (cached) and SVG export
 │   ├── yaml_editor_service.py – get_params_dict, get_tests_dict, gui_repr_param, sync_form_to_yaml
 │   └── plugin_context.py   – PluginContext facade handed to tab plugins (see PLUGINS.md)
 └── widgets/
@@ -59,8 +60,9 @@ gui_qt/
 ├── theme.py                – night/dark/light palettes → QSS + QPalette; plot_theme()
 ├── controllers/            – simulation_controller, history_controller (Qt signals, no after())
 ├── workers/sim_worker.py   – QThread worker emitting queued progress/chunk/finished signals
-├── services/               – throttle, canvas_menu (QMenu), figure_export, latex_export
-├── tabs/                   – editor / measurements / histogram / analytics / plots / equations
+├── services/               – throttle, canvas_menu (QMenu), figure_export, latex_export,
+│                             schematic_loader (worker thread), worker_pool
+├── tabs/                   – editor / schematic / measurements / histogram / analytics / plots / equations
 └── widgets/                – settings_dialog, run_annotation_dialog, mpl_canvas, helpers
 ```
 
@@ -80,6 +82,8 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 | `test_gui_qt_smoke.py` | Qt GUI smoke tests (offscreen): window, tabs, themes, worker, plugins |
 | `test_measurements_errors.py` | Per-testbench error scoping, ERROR status, `error_rows`, lost-batch rows |
 | `test_curve_hover.py` | Waveform-curve hover: nearest-curve hit test, tooltip text, redraw lifecycle |
+| `test_xschem.py` | xschem netlisting (missing symbols), the preview's SVG export, netlist and hierarchy tree |
+| `test_schematic_preview.py` / `test_schematic_tab.py` | Schematic tab: testbench list, tree cache, when xschem runs, messages, picture and tree |
 
 ---
 
@@ -103,6 +107,18 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 
 ### Xschem netlists with missing symbols (`engines/xschem.py`)
 *   `run_xschem` rejects a SPICE netlist containing xschem's `* <inst> - <sym> IS MISSING !!!!` comment (`missing_symbols`), which fails that testbench via `template_error`. The exit code cannot be used: xschem 3.4.8RC returns rc=10 for clean schematics too. `--spectre` netlists drop a missing instance with no marker, so the VACASK xschem path is not covered.
+
+### Schematic preview (`engines/xschem.py`, `uikit/services/schematic_preview.py`, `gui_qt/tabs/schematic_tab.py`)
+*   **Export with `xschem -q -x --command "xschem print svg {<file>} 40000 28000"`, never `--svg --plotfile`.** Headless xschem has no window to zoom to fit, so `--svg` exports its default 1000×700 view at the origin; a schematic's objects sit at negative coordinates and the picture comes out empty (rc 0, no message). `--tcl "set dark_colorscheme 0|1"` picks xschem's light or dark colours (`theme.is_light`). An export without any drawing element is an error.
+*   **The canvas is 40000×28000 (`SVG_CANVAS`), not the automatic `0 0`.** QtSvg cuts font sizes to whole pixels: on the automatic 1000×700 canvas labels are up to 43 % too small, and on a large sheet they reach size 0, which Qt draws oversized.
+*   **`screen_lines` rewrites the line widths.** Headless xschem writes `stroke-width: 0.24` whatever the canvas: nearly invisible at 1000×700, gone at `SVG_CANVAS`. Wires become 1.5 px and buses 3 px at every zoom (`vector-effect: non-scaling-stroke`). Buses have their width inline and dashes are in canvas units, so the stylesheet alone is not enough. Both elements get their layer's whole pen inline: before Qt 6.10, one stroke property on an element hides the stylesheet's others (colour included), and it is not drawn.
+*   **The preview's xschem calls get their own `USER_CONF_DIR`** (`_private_conf_tcl`): every xschem call, headless ones too, puts its schematic on the *Open recent* list in `~/.xschem` (10 entries). `run_xschem` still does.
+*   **The tree comes from a SPICE-mode netlist** (`hierarchy_netlist`, `schematic_tree`), whatever the testbench's engine: xschem writes `** sch_path: <.sch>` first and before every `.subckt` it netlists from a schematic. Only those cells are children: PDK devices are `X` instances too, of model-library cells. xschem also netlists a cell whose instance it leaves out (`spice_ignore=true`, the schematic beside its extracted twin); it is in the tree with `simulated=False`, so every `sch_path` is. Spectre netlists write `// sch_path:` and drop missing instances without a marker.
+*   **Every xschem call goes through `_run_xschem_process`** (cwd = `PROJECT_ROOT`, stdin closed, timeout, kill). `run_xschem` passes the simulation's abort flag; the preview passes its own cancel event and **never reads the abort flag**, so *Stop Simulation* does not blank it. The preview writes into `FAST_TMP/schematic_preview/`, which `run_xschem`'s scan of the direct entries of `FAST_TMP` never sees, and never through `run_xschem` (it would share `FAST_TMP/<stem>.spice` with a run).
+*   **The tab runs xschem only when shown.** Unlike the plot tabs it does not draw in the never-shown window under construction, which would start xschem at startup. A datasheet or theme change reloads it when visible and marks it stale otherwise; tests call `reload()` directly. Jobs run on their own single-thread pool (`schematic_loader`, on a `SingleThreadPool` of `gui_qt/services/worker_pool.py`), so a slow netlist never holds up other loads.
+*   **QtSvg is optional at runtime**: it is in PySide6-Essentials, but some builds lack Qt's SVG library (MSYS2: "DLL load failed"). Only `schematic_tab.svg_classes()` imports it, and the tab shows a message without it; its picture tests skip there.
+*   The SVG is not cached (an export takes about 0.1 s; a `.sch`-keyed cache would miss `.sym` edits). The tree is cached under the stat signature of every schematic in it and the `.sym` beside it; *Refresh* rebuilds it for `xschemrc` or library edits.
+*   **On show and on `QEvent.WindowActivate` the tab asks `schematic_preview.changed`** and redraws only if a file changed. The check runs on the worker: a stat takes 4 to 8 ms on a Docker-mounted project. A failed netlist drops the cached tree, so it is not retried on every window switch. A reload of the same testbench keeps the schematic, the zoom and the open branches.
 
 ### Safe Expression Evaluation (`expression.py`)
 *   **Never** call Python `eval()`, `exec()`, or `df.eval(engine='python')` directly in user-facing code.

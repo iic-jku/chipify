@@ -609,6 +609,30 @@ class DatasheetEditorTab(QWidget):
         self._window.set_status("Datasheet saved.", "#2ecc71")
         return True
 
+    def _form_document(self) -> dict:
+        """The form's data synced onto a copy of the document (nothing changes)."""
+        data = self.current_yaml_data if isinstance(self.current_yaml_data, dict) else {}
+        data = _ye.sync_form_to_yaml(
+            copy.deepcopy(data), self.param_key, self.test_key,
+            self.param_vars, self.test_vars, QuotedString,
+        )
+        return _ye.set_description(data, self.desc_edit.text())
+
+    def current_document(self) -> dict:
+        """The datasheet as the visible view holds it, without syncing or saving.
+
+        Other parts of the window derive their testbench and name lists from it,
+        so they offer names before they are saved. In Raw view, text that
+        does not parse yields the document as last synced.
+        """
+        if self.stack.currentIndex() != 1:
+            return self._form_document()
+        try:
+            data = yaml.safe_load(self.raw_editor.toPlainText())
+        except Exception:  # noqa: BLE001 — half-typed YAML
+            data = None
+        return data if isinstance(data, dict) else copy.deepcopy(self.current_yaml_data or {})
+
     def _view_snapshot(self) -> object:
         """What the visible view holds: the form's data, or the raw text.
 
@@ -616,12 +640,7 @@ class DatasheetEditorTab(QWidget):
         the combo already names the new view but the old one is still shown.
         """
         if self.stack.currentIndex() == 0:
-            data = self.current_yaml_data if isinstance(self.current_yaml_data, dict) else {}
-            data = _ye.sync_form_to_yaml(
-                copy.deepcopy(data), self.param_key, self.test_key,
-                self.param_vars, self.test_vars, QuotedString,
-            )
-            return _ye.set_description(data, self.desc_edit.text())
+            return self._form_document()
         return self.raw_editor.toPlainText()
 
     def _mark_clean(self) -> None:

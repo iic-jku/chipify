@@ -48,6 +48,7 @@ a plugin system for custom plots, reports, and expressions.
 - **Reports** — export to PDF, Markdown, and LaTeX; PNG/SVG plot exporters.
 - **Pluggable** — add your own plots, reports, expressions, and exporters (see [PLUGINS.md](PLUGINS.md)).
 - **Multi Plot Dashboard** - arrange a selection of plots on a second window.
+- **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic.
 
 ![Multi Plot Dashboard](./doc/images/multi-plot.png)
 
@@ -61,7 +62,8 @@ available on your `PATH`:
 - **[Xschem](https://xschem.sourceforge.io/)** — schematic capture / netlist generation
 - *(optional)* **[VACASK](https://vacask.fke.uni-lj.si/)** + PyOPUS — alternative simulation backend
 - *(Linux)* **PySide6 system libraries** — the Qt GUI runs on `PySide6-Essentials`
-  (installed automatically by pip; only QtCore/QtGui/QtWidgets are used, so the
+  (installed automatically by pip; only QtCore/QtGui/QtWidgets and, for the
+  schematic preview, QtSvg/QtSvgWidgets are used, all part of Essentials, so the
   larger PySide6 Addons aren't needed). Qt still needs a few shared libraries that
   pip can't install:
   - **`libegl1` / `libgl1`** (`libEGL.so.1` / `libGL.so.1`) are dlopened when Qt

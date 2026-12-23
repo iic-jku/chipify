@@ -7,6 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Schematic tab** (GitHub issue #2): the testbenches of the selected
+  datasheet as xschem draws them, in xschem's dark or light colours to match
+  the theme, zoomable (wheel, drag, *Fit*). A tree beside the picture lists
+  every schematic below the testbench, taken from the netlist's `sch_path`
+  lines, and shows each one when selected, with its SPICE path (`x1.x3`).
+  A schematic no instance uses, for example because an extracted netlist
+  replaces it, is listed as *not simulated*. Instances whose symbol xschem
+  cannot find are named above the picture, with their schematic.
+  *Open in xschem* opens the shown schematic in xschem from the project root,
+  so symbols resolve as in a run; back in chipify, the tab redraws edited
+  schematics by itself and keeps the selected one and the zoom. xschem runs
+  only when the tab is shown, on a worker thread; an imported netlist
+  (`source: netlist`), a missing xschem or a PySide6 without QtSvg gets a
+  message instead of a picture.
 - The Datasheet Editor's **New…** dialog can start from an existing datasheet
   instead of the blank template ("Start from"). The new file is a copy of the
   saved datasheet with its comments, equations, reports block and

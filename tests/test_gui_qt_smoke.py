@@ -168,8 +168,8 @@ def test_transient_latex_export_no_data_is_graceful(window, monkeypatch):
 
 def test_plot_tabs_present(window):
     titles = [window.tabs.tabText(i) for i in range(window.tabs.count())]
-    assert titles == ["Datasheet Editor", "Measurements", "Histogram",
-                      "Analytics", "Plots"]
+    assert titles == ["Datasheet Editor", "Schematic", "Measurements",
+                      "Histogram", "Analytics", "Plots"]
     # Equations editor is embedded as the editor's third column, not a tab.
     assert window.editor_tab.equations_panel is window.equations_tab
 

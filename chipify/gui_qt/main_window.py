@@ -44,6 +44,7 @@ from chipify.gui_qt.tabs.editor_tab import DatasheetEditorTab
 from chipify.gui_qt.tabs.histogram_tab import HistogramTab
 from chipify.gui_qt.tabs.measurements_tab import MeasurementsTab
 from chipify.gui_qt.tabs.plots_tab import PlotsTab
+from chipify.gui_qt.tabs.schematic_tab import SchematicTab
 from chipify.gui_qt.widgets.helpers import compact_combo, deferred
 
 log = logging.getLogger("chipify.gui_qt.main_window")
@@ -122,7 +123,11 @@ class MainWindow(QMainWindow):
         self.histogram_tab = HistogramTab(self.app_state, self.plot_theme)
         self.analytics_tab = AnalyticsTab(self.app_state, self.plot_theme)
         self.plots_tab = PlotsTab(self.app_state, self.plot_theme)
+        # The testbenches as xschem draws them: part of the datasheet, not of
+        # the results, hence next to the editor. It runs xschem only when shown.
+        self.schematic_tab = SchematicTab(self)
         self.tabs.addTab(self.editor_tab, "Datasheet Editor")
+        self.tabs.addTab(self.schematic_tab, "Schematic")
         self.tabs.addTab(self.measurements_tab, "Measurements")
         self.tabs.addTab(self.histogram_tab, "Histogram")
         self.tabs.addTab(self.analytics_tab, "Analytics")
@@ -371,6 +376,7 @@ class MainWindow(QMainWindow):
             app.setFont(font)
             app.setPalette(theme.build_palette(self.theme_name))
             app.setStyleSheet(theme.build_qss(self.theme_name, font_size))
+        self.schematic_tab.set_dark(not theme.is_light(self.theme_name))
         # Re-emit so the plot tabs redraw with the new matplotlib palette.
         if self.app_state.current_df is not None:
             self.app_state.data_changed.emit(
@@ -523,6 +529,7 @@ class MainWindow(QMainWindow):
             return
         self.refresh_history()
         self.editor_tab.load_datasheet()
+        self.schematic_tab.on_datasheet_changed()
         self._load_selected_datasheet_results()
 
     def set_active_datasheet(self, name: str) -> None:
@@ -532,6 +539,7 @@ class MainWindow(QMainWindow):
             self.datasheet_combo.setCurrentText(name)
         self.refresh_history()
         self.editor_tab.load_datasheet()
+        self.schematic_tab.on_datasheet_changed()
         self._load_selected_datasheet_results()
 
     def _load_selected_datasheet_results(self) -> None:

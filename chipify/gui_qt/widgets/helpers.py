@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Callable
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QComboBox, QSizePolicy, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QSizePolicy, QWidget
 
 
 def autoclose_combo(combo: QComboBox) -> QComboBox:
@@ -66,3 +66,20 @@ def elide_horizontally(widget: QWidget) -> QWidget:
     policy.setHorizontalPolicy(QSizePolicy.Ignored)
     widget.setSizePolicy(policy)
     return widget
+
+
+def wait_until(predicate: Callable[[], bool], timeout_ms: int = 30000) -> bool:
+    """Process Qt events until *predicate* holds; False on timeout.
+
+    For callers that need an asynchronous draw finished (tests, exports).
+    """
+    import time
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    app = QApplication.instance()
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.001)
+    return True
