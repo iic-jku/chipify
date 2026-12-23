@@ -117,10 +117,12 @@ class NgspiceSimulator(BaseSimulator):
         # Scalar capture: echo MY_DATA:$&<name0> $&<name1> ... in value_lst
         # order. Each datasheet scalar key must name a vector the testbench
         # defines (via let/meas); the run() side parses these positionally,
-        # so chipify now controls both ends and the order can't drift.
+        # so chipify now controls both ends and the order can't drift. The
+        # echo asks for the testbench's name (``source``); an ``alias:`` only
+        # renames the result once it is parsed.
         value_lst = getattr(test, "value_lst", []) or []
         if value_lst:
-            echoed = " ".join(f"$&{v.name}" for v in value_lst)
+            echoed = " ".join(f"$&{v.source}" for v in value_lst)
             inject_parts.append(f"echo MY_DATA:{echoed}")
 
         # setplot ensures wrdata pulls from the right vector store when

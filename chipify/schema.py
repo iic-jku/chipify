@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import math
 from typing import Any
 
 import numpy as np
@@ -175,38 +176,221 @@ def _parse_scalar_value(raw: Any) -> float | None:
         raise SchemaError(f"expected a number, got {raw!r}") from exc
 
 
+# ── Sweep parameters ──────────────────────────────────────────────────────────
+
+#: A parameter's role. Conditions (temperature, supply, corner, seed) are what
+#: one design has to survive; design parameters (a device's W or L) choose the
+#: design, so yield is taken per combination of their values (a design point)
+#: instead of pooled over every run.
+ROLE_CONDITION = "condition"
+ROLE_DESIGN = "design"
+PARAM_ROLES = (ROLE_CONDITION, ROLE_DESIGN)
+
+#: Keys the mapping form of a parameter may carry.
+_PARAM_KEYS = ("role", "values", "from", "to", "step", "points", "scale")
+#: ``scale:`` of the ``from/to/points`` form.
+PARAM_SCALES = ("lin", "log")
+#: Upper bound on one parameter's values in the ``from/to`` forms. Checked
+#: before any value is built, so a mistyped step (1e-12 instead of 1e-6) fails
+#: at once instead of building a list of a trillion floats.
+MAX_PARAM_VALUES = 1_000_000
+
+
+def _param_number(name: str, key: str, raw: Any) -> int | float:
+    """A ``from``/``to``/``step``/``points`` value as a finite number.
+
+    Strings are accepted because PyYAML (YAML 1.1) reads ``1e-6``, which has
+    no dot, as the string '1e-6'. Whole-number text stays an int.
+    """
+    if isinstance(raw, bool) or raw is None:
+        raise SchemaError(f"Parameter {name!r}: {key} must be a number, got {raw!r}")
+    value: int | float
+    if isinstance(raw, (int, float)):
+        value = raw
+    else:
+        text = str(raw).strip()
+        try:
+            value = int(text)
+        except ValueError:
+            try:
+                value = float(text)
+            except ValueError:
+                raise SchemaError(
+                    f"Parameter {name!r}: {key} must be a number, got {raw!r}") from None
+    if not math.isfinite(value):
+        raise SchemaError(f"Parameter {name!r}: {key} must be finite, got {raw!r}")
+    return value
+
+
+def _round_sig(value: float) -> float:
+    """*value* at 12 significant digits: a 0.1 step lands on 0.3, not 0.30000000000000004."""
+    return float(f"{value:.12g}")
+
+
+def _step_values(name: str, start: int | float, stop: int | float,
+                 step: int | float) -> list[int] | list[float]:
+    """``from``, ``from + step``, … up to and including ``to``.
+
+    Inclusive, unlike ``range``: a sweep written "from 1 to 5 step 1" means 1
+    to 5. A step that misses ``to`` by rounding error (0.36 / 0.18) still
+    reaches it. Whole-number bounds and step stay ints, as ``range`` does.
+    """
+    if step == 0:
+        raise SchemaError(f"Parameter {name!r}: step must not be 0.")
+    span = stop - start
+    if span != 0 and (span > 0) != (step > 0):
+        raise SchemaError(
+            f"Parameter {name!r}: a step of {step} never gets from {start} to {stop}.")
+    count = span / step
+    if count >= MAX_PARAM_VALUES:
+        raise SchemaError(
+            f"Parameter {name!r}: from {start} to {stop} in steps of {step} gives "
+            f"{math.floor(count) + 1:.4g} values (at most {MAX_PARAM_VALUES}).")
+    n = math.floor(count + 1e-9 * max(1.0, abs(count))) + 1
+    if all(isinstance(x, int) for x in (start, stop, step)):
+        return [int(start) + i * int(step) for i in range(n)]
+    return [_round_sig(start + i * step) for i in range(n)]
+
+
+def _points_values(name: str, start: int | float, stop: int | float,
+                   raw_points: Any, scale: str) -> list[float]:
+    """*points* values from ``from`` to ``to``, evenly spaced or geometric.
+
+    ``scale: log`` takes the bounds as values (1e3 to 1e6), not as exponents
+    the way the ``logspace`` DSL does.
+    """
+    points = _param_number(name, "points", raw_points)
+    if float(points) != int(points) or points < 1:
+        raise SchemaError(
+            f"Parameter {name!r}: points must be a whole number of at least 1, "
+            f"got {raw_points!r}")
+    n = int(points)
+    if n > MAX_PARAM_VALUES:
+        raise SchemaError(
+            f"Parameter {name!r}: {n} points (at most {MAX_PARAM_VALUES}).")
+    if scale == "log":
+        if start <= 0 or stop <= 0:
+            raise SchemaError(
+                f"Parameter {name!r}: a logarithmic sweep needs from and to above 0, "
+                f"got {start} and {stop}.")
+        values = np.geomspace(float(start), float(stop), n)
+    else:
+        values = np.linspace(float(start), float(stop), n)
+    return [_round_sig(float(v)) for v in values.tolist()]
+
+
+def _expand_values(name: str, value: Any) -> list[Any]:
+    """A list, a range-DSL string or a scalar as the list of values to sweep.
+
+    Scalars (numbers and non-DSL strings) become one-element lists so that
+    every parameter is a sweepable sequence — ``generate_cases`` builds the
+    case grid with ``itertools.product``, which would otherwise crash on a
+    bare number or silently sweep a bare string character by character.
+    """
+    if isinstance(value, str):
+        # Only attempt DSL parsing for strings that look like function calls
+        stripped = value.strip()
+        if stripped and stripped[0].isalpha() and "(" in stripped:
+            try:
+                return list(_parse_range_dsl(stripped))
+            except ValueError as exc:
+                raise SchemaError(f"Parameter {name!r}: {exc}") from exc
+        return [value]
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _expand_mapping(name: str, spec: dict[Any, Any]) -> tuple[list[Any], str]:
+    """The mapping form: a ``role`` plus ``values`` or a ``from/to`` range."""
+    unknown = [str(k) for k in spec if k not in _PARAM_KEYS]
+    if unknown:
+        raise SchemaError(
+            f"Parameter {name!r}: unknown key(s) {unknown}; "
+            f"use {', '.join(_PARAM_KEYS)}.")
+    raw_role = spec.get("role")
+    role = ROLE_CONDITION if raw_role is None else str(raw_role).strip().lower()
+    if role not in PARAM_ROLES:
+        raise SchemaError(
+            f"Parameter {name!r}: role must be one of {list(PARAM_ROLES)}, got {raw_role!r}")
+
+    forms = [k for k in ("values", "step", "points") if k in spec]
+    if len(forms) != 1:
+        found = f"got {' and '.join(forms)}" if forms else "got none"
+        raise SchemaError(
+            f"Parameter {name!r}: give exactly one of 'values', 'from/to/step' "
+            f"or 'from/to/points' ({found}).")
+    if forms == ["values"]:
+        extra = [k for k in ("from", "to", "scale") if k in spec]
+        if extra:
+            raise SchemaError(
+                f"Parameter {name!r}: {extra} cannot be combined with 'values'.")
+        return _expand_values(name, spec["values"]), role
+
+    missing = [k for k in ("from", "to") if k not in spec]
+    if missing:
+        raise SchemaError(
+            f"Parameter {name!r}: the range needs {' and '.join(map(repr, missing))}.")
+    start = _param_number(name, "from", spec["from"])
+    stop = _param_number(name, "to", spec["to"])
+    if forms == ["step"]:
+        if "scale" in spec:
+            raise SchemaError(
+                f"Parameter {name!r}: 'scale' belongs to the from/to/points form.")
+        return _step_values(name, start, stop,
+                            _param_number(name, "step", spec["step"])), role
+    scale = str(spec.get("scale") or "lin").strip().lower()
+    if scale not in PARAM_SCALES:
+        raise SchemaError(
+            f"Parameter {name!r}: scale must be one of {list(PARAM_SCALES)}, "
+            f"got {spec.get('scale')!r}")
+    return _points_values(name, start, stop, spec["points"], scale), role
+
+
+def expand_parameter(name: str, raw: Any) -> tuple[list[Any], str]:
+    """One ``parameters:`` entry as ``(values to sweep, role)``.
+
+    The only expansion of a parameter: the datasheet loader and the editor's
+    value preview both call it, so the preview always shows what a run sweeps.
+    Accepts a list, a scalar, a range-DSL string, or the mapping form::
+
+        vdd:  {from: 1.62, to: 1.98, step: 0.18}               # inclusive
+        fin:  {from: 1.0e3, to: 1.0e6, points: 4, scale: log}  # lin | log
+        W_M1: {role: design, values: [1.0e-6, 2.0e-6]}         # any plain form
+
+    Raises SchemaError naming the parameter on any malformed entry.
+    """
+    if isinstance(raw, dict):
+        return _expand_mapping(name, raw)
+    return _expand_values(name, raw), ROLE_CONDITION
+
+
+def _validate_parameter_block(
+    params_raw: dict[str, Any],
+) -> tuple[dict[str, list[Any]], list[str]]:
+    """The ``parameters:`` block as (name -> values, design parameter names)."""
+    values: dict[str, list[Any]] = {}
+    design: list[str] = []
+    for key, raw in params_raw.items():
+        if not isinstance(key, str):
+            raise SchemaError(f"Parameter key must be a string, got {key!r}")
+        values[key], role = expand_parameter(key, raw)
+        if role == ROLE_DESIGN:
+            design.append(key)
+    return values, design
+
+
 def validate_parameters(params_raw: dict[str, Any]) -> dict[str, Any]:
     """
     Validate and normalise the ``parameters:`` block.
 
-    Sequences expressed as range-DSL strings are expanded here. Scalars
-    (numbers and non-DSL strings) are wrapped in one-element lists so that
-    every parameter value is a sweepable sequence — ``generate_cases`` builds
-    the case grid with ``itertools.product``, which would otherwise crash on
-    a bare number or silently sweep a bare string character by character.
+    Every entry is expanded by :func:`expand_parameter` into the list of values
+    it sweeps (DSL strings and ``from/to`` ranges expanded, scalars wrapped).
 
     Returns a dict mapping parameter names to lists of values.
     Raises SchemaError on malformed entries.
     """
-    result: dict[str, Any] = {}
-    for key, value in params_raw.items():
-        if not isinstance(key, str):
-            raise SchemaError(f"Parameter key must be a string, got {key!r}")
-        if isinstance(value, str):
-            # Only attempt DSL parsing for strings that look like function calls
-            stripped = value.strip()
-            if stripped and stripped[0].isalpha() and "(" in stripped:
-                try:
-                    result[key] = _parse_range_dsl(stripped)
-                except ValueError as exc:
-                    raise SchemaError(f"Parameter {key!r}: {exc}") from exc
-            else:
-                result[key] = [value]
-        elif isinstance(value, list):
-            result[key] = value
-        else:
-            result[key] = [value]
-    return result
+    return _validate_parameter_block(params_raw)[0]
 
 
 def _validate_description(data: dict[str, Any]) -> str:
@@ -426,7 +610,7 @@ def validate_datasheet(data: dict[str, Any]) -> "Any":  # returns util.Stimuli
     # ── Parameters ────────────────────────────────────────────────────────────
     params_raw = _mapping_block(data, ("parameters", "params", "sweep"),
                                 "a mapping of parameter names to values")
-    stim.params = validate_parameters(params_raw)
+    stim.params, stim.design_params = _validate_parameter_block(params_raw)
 
     # ── Custom equations (scalar + waveform) ──────────────────────────────────
     stim.equations = _validate_equations(data, "equations")
@@ -467,7 +651,8 @@ def validate_datasheet(data: dict[str, Any]) -> "Any":  # returns util.Stimuli
                     )
                 if bounds:
                     cls = SCHEMA_KEY_TO_CLASS[val_name]
-                    analyses.append(cls(signals=[str(s) for s in bounds]))
+                    names, sources = _signal_entries(f"tests.{tb_path}.{val_name}", bounds)
+                    analyses.append(cls(signals=names, sources=sources))
                 continue
 
             if val_name == "measure":
@@ -522,8 +707,12 @@ def validate_datasheet(data: dict[str, Any]) -> "Any":  # returns util.Stimuli
                 ) from exc
             unit_raw = bounds.get("unit", bounds.get("units"))
             unit = str(unit_raw).strip() or None if unit_raw is not None else None
+            # The key is the testbench's name for the result; an alias is the
+            # name chipify gives it everywhere else.
+            alias = _alias(bounds.get("alias"), f"tests.{tb_path}.{val_name}")
             value_lst.append(
-                Value(name=str(val_name), vmin=vmin, vmax=vmax, vtyp=vtyp, unit=unit)
+                Value(name=alias or str(val_name), vmin=vmin, vmax=vmax, vtyp=vtyp,
+                      unit=unit, source=str(val_name))
             )
 
         t = Test(tb_path, value_lst)
@@ -535,6 +724,48 @@ def validate_datasheet(data: dict[str, Any]) -> "Any":  # returns util.Stimuli
 
     _check_result_columns(stim)
     return stim
+
+
+def _alias(raw: Any, path: str) -> str | None:
+    """An optional ``alias:`` as stripped text; None when absent or blank."""
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list, bool)):
+        raise SchemaError(f"{path}.alias: expected a name, got {type(raw).__name__}")
+    return str(raw).strip() or None
+
+
+def _signal_entries(path: str, entries: list[Any]) -> tuple[list[str], list[str]]:
+    """A ``*_signals`` list as (chipify's names, the testbench's names).
+
+    An entry is the testbench's signal (``v(out)``), or a mapping
+    ``{signal: v(in), alias: vin}`` when chipify should call it something
+    else: the alias then names the CSV column, the plot legend and the
+    transient-equation variable.
+    """
+    names: list[str] = []
+    sources: list[str] = []
+    aliased: dict[str, bool] = {}
+    for i, entry in enumerate(entries):
+        if isinstance(entry, dict):
+            unknown = [str(k) for k in entry if k not in ("signal", "alias")]
+            if unknown:
+                raise SchemaError(f"{path}[{i}]: unknown key(s) {unknown}; use signal and alias.")
+            source = str(entry.get("signal") or "").strip()
+            if not source:
+                raise SchemaError(f"{path}[{i}]: 'signal' is missing.")
+            name = _alias(entry.get("alias"), f"{path}[{i}]") or source
+        else:
+            source = name = str(entry)
+        # Two plain entries for the same signal were always accepted (they
+        # share one column); a clash an alias creates is a naming mistake.
+        is_alias = name != source
+        if name in aliased and (is_alias or aliased[name]):
+            raise SchemaError(f"{path}: two signals are named {name!r}; give one another alias.")
+        aliased[name] = aliased.get(name, False) or is_alias
+        names.append(name)
+        sources.append(source)
+    return names, sources
 
 
 def _mapping_block(data: dict[str, Any], keys: tuple[str, ...],
@@ -568,18 +799,34 @@ def _check_result_columns(stim: Any) -> None:
     """
     from chipify.data_loader import RESERVED_COLUMNS, TB_PASS_SUFFIX, tb_error_col
 
+    for test in stim.tests:
+        # An alias may name a result like another result of the same testbench
+        # (``gain: {alias: x}`` next to ``x:``): one column for two values.
+        sources: dict[str, str] = {}
+        for val in test.value_lst:
+            if val.name in sources:
+                raise SchemaError(
+                    f"tests.{test.tb_path}.{val.source}: {sources[val.name]!r} of this "
+                    f"testbench is already stored as {val.name!r}; give one of them "
+                    f"another alias."
+                )
+            sources[val.name] = val.source
+
     owners: dict[str, str] = {}
     for test in stim.tests:
-        # A measure: entry may compute a value of the same testbench.
-        names = dict.fromkeys([v.name for v in test.value_lst] + list(test.measure))
+        # A measure: entry may compute a value of the same testbench; one named
+        # like a value's testbench name defines that value, not a column.
+        keys = {v.name: v.source for v in test.value_lst}
+        names = dict.fromkeys([v.name for v in test.value_lst]
+                              + [m for m in test.measure if m not in keys.values()])
         for name in names:
             owner = owners.setdefault(name, test.tb_path)
             if owner != test.tb_path:
                 raise SchemaError(
-                    f"tests.{test.tb_path}.{name}: testbench {owner!r} already "
-                    f"declares {name!r}. Results are stored by measurement name, "
-                    f"so each testbench needs its own (for example with a "
-                    f"testbench prefix)."
+                    f"tests.{test.tb_path}.{keys.get(name, name)}: testbench {owner!r} already "
+                    f"declares {name!r}. Results are stored by name, so each "
+                    f"testbench needs its own: give one of them an alias, for "
+                    f"example 'alias: {name}_{test.tb_path}'."
                 )
 
     generated = {col: "a column chipify writes itself" for col in RESERVED_COLUMNS}

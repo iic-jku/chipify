@@ -33,6 +33,9 @@ class Stimuli:
         # when the run started, not as it reads after later edits.
         self.source_bytes: bytes = b""
         self.params: dict[str, Any] = {}
+        # The parameters marked ``role: design``, in datasheet order. Every
+        # combination of their values is one design point, with its own yield.
+        self.design_params: list[str] = []
         self.tests: list[Test] = []
         # One-line ``description:`` — report cover and batch summary page.
         self.description: str = ""
@@ -67,6 +70,7 @@ class Stimuli:
             raise ValueError(f"Datasheet {file_path!r} schema error: {exc}") from exc
 
         self.params = validated.params
+        self.design_params = list(getattr(validated, "design_params", []))
         self.tests = validated.tests
         self.description = getattr(validated, "description", "")
         self.equations = getattr(validated, "equations", [])
@@ -125,8 +129,15 @@ class Value:
         vmax: float | None,
         vtyp: float | None,
         unit: str | None = None,
+        source: str | None = None,
     ) -> None:
+        # chipify's name for the result: its column, the name specs, equations,
+        # reports and plots use. The datasheet's ``alias:`` when one is set.
         self.name = name
+        # The testbench's name for it: the vector ngspice echoes, the .raw
+        # name VACASK looks up. Only the engines read it; equal to ``name``
+        # unless an alias renames the result.
+        self.source: str = source or name
         self.vmin = vmin
         self.vmax = vmax
         self.vtyp = vtyp

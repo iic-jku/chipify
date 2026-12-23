@@ -336,18 +336,18 @@ def test_grouped_tornado_tex_is_the_same_from_both_windows(gui, tmp_path):
         cell.deleteLater()
 
 
-def test_reports_dialog_offers_sweeps_for_the_yield_matrix_axes(gui):
-    from chipify.gui_qt.widgets.reports_dialog import _Choices, ReportsDialog  # noqa: F401
+def test_reports_tab_offers_sweeps_for_the_yield_matrix_axes(gui):
+    from chipify.gui_qt.widgets.reports_panel import _Choices, ReportsPanel
     from chipify.reports import PlotSpec
-    dialog = ReportsDialog.__new__(ReportsDialog)
-    dialog._choices = _Choices(_df(), _S())
+    panel = ReportsPanel.__new__(ReportsPanel)
+    panel._choices = _Choices(_df(), _S())
     from PySide6.QtWidgets import QComboBox
-    combo = ReportsDialog._make_field(dialog, PlotSpec("corner_yield", options={"x": "temp"}), "x")
+    combo = ReportsPanel._make_field(panel, PlotSpec("corner_yield", options={"x": "temp"}), "x")
     assert isinstance(combo, QComboBox)
     items = [combo.itemText(i) for i in range(combo.count())]
     assert set(items) == set(_Choices(_df(), _S()).sweeps)
     assert "gain" not in items
-    scatter = ReportsDialog._make_field(dialog, PlotSpec("scatter", options={}), "x")
+    scatter = ReportsPanel._make_field(panel, PlotSpec("scatter", options={}), "x")
     assert "gain" in [scatter.itemText(i) for i in range(scatter.count())]
 
 

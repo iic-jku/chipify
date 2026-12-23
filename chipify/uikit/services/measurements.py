@@ -437,3 +437,122 @@ def error_rows(df: pd.DataFrame, stim: Any) -> list[ErrorRow]:
                 conditions={k: first[k] for k in param_cols if k in first},
             ))
     return out
+
+
+# ── Design points ─────────────────────────────────────────────────────────────
+
+def fmt_param_value(val: Any) -> str:
+    """One sweep-parameter value: floats compact (``1e-06``), the rest as is."""
+    return f"{val:g}" if isinstance(val, float) else str(val)
+
+
+def fmt_conditions(conditions: dict[str, Any]) -> str:
+    """Compact ``name=value, …`` rendering of a sweep point."""
+    return ", ".join(f"{key}={fmt_param_value(val)}" for key, val in conditions.items())
+
+
+@dataclass
+class DesignPointRow:
+    """One design point: one combination of the design parameters' values.
+
+    The conditions (temperature, corner, seed) vary inside a point, so its
+    yield is the share of its runs that met every spec, and the points can be
+    compared as candidate designs. Pooling them, as the overall yield does,
+    mixes good and bad designs into one number.
+    """
+    values: dict[str, Any]
+    runs: int
+    passed: int
+    yield_pct: float
+    #: Smallest Cpk over the point's measurements: ``inf`` when every one is
+    #: in spec without spread, ``nan`` when none has a Cpk.
+    min_cpk: float
+    status: str        # worst over its measurements: ERROR > FAIL > PASS
+    best: bool = False
+
+    @property
+    def label(self) -> str:
+        return fmt_conditions(self.values)
+
+    @property
+    def min_cpk_str(self) -> str:
+        if math.isnan(self.min_cpk):
+            return "-"
+        return "INF" if math.isinf(self.min_cpk) else f"{self.min_cpk:.2f}"
+
+
+def _row_cpk(row: MeasurementRow) -> float:
+    """A measurement row's Cpk as a number, its INF / 0.00 cases included."""
+    if not math.isnan(row.cpk):
+        return row.cpk
+    if row.cpk_str == "INF":
+        return math.inf
+    if row.cpk_str == "0.00":
+        return 0.0
+    return math.nan
+
+
+def design_point_frame(df: pd.DataFrame, values: dict[str, Any]) -> pd.DataFrame:
+    """The runs of *df* at the design point *values* (all of *df* when empty)."""
+    mask = pd.Series(True, index=df.index)
+    for name, val in values.items():
+        if name not in df.columns:
+            continue
+        col = df[name]
+        mask &= col.isna() if pd.isna(val) else (col == val)
+    return df[mask]
+
+
+def design_points(df: pd.DataFrame, stim: Any) -> list[DesignPointRow]:
+    """Yield, min Cpk and status per design point, in the datasheet's order.
+
+    The one implementation behind the Measurements tab and the PDF and
+    Markdown reports. Takes the **full** results frame, like
+    :func:`measurement_rows`: errors are scoped per testbench inside each
+    point. Empty when the datasheet marks no parameter ``role: design`` or the
+    frame lacks their columns, so a sweep without design parameters looks
+    exactly as before. The best point (highest yield, then highest min Cpk) is
+    flagged when there is more than one.
+    """
+    design = [p for p in (getattr(stim, "design_params", None) or []) if p in df.columns]
+    if not design or df.empty:
+        return []
+    prepared = _dl.prepare_results(df)
+    params = getattr(stim, "params", {}) or {}
+
+    def position(name: str, val: Any) -> int:
+        try:
+            return list(params.get(name) or []).index(val)
+        except ValueError:
+            return len(params.get(name) or [])
+
+    points: list[DesignPointRow] = []
+    for key, group in prepared.groupby(design, sort=False, dropna=False):
+        key_t = key if isinstance(key, tuple) else (key,)
+        values = {name: (val.item() if isinstance(val, np.generic) else val)
+                  for name, val in zip(design, key_t)}
+        summary = _dl.result_summary(group)
+        rows = measurement_rows(group, stim)
+        statuses = {r.status for r in rows}
+        if STATUS_ERROR in statuses:
+            status = STATUS_ERROR
+        elif STATUS_FAIL in statuses:
+            status = STATUS_FAIL
+        elif rows:
+            status = STATUS_PASS
+        else:
+            status = STATUS_PASS if summary.total and summary.passed == summary.total else STATUS_FAIL
+        cpks = [c for c in (_row_cpk(r) for r in rows) if not math.isnan(c)]
+        points.append(DesignPointRow(
+            values=values, runs=summary.total, passed=summary.passed,
+            yield_pct=summary.yield_pct,
+            min_cpk=min(cpks) if cpks else math.nan,
+            status=status,
+        ))
+
+    points.sort(key=lambda p: tuple(position(n, p.values[n]) for n in design))
+    if len(points) > 1:
+        best = max(points, key=lambda p: (
+            p.yield_pct, -math.inf if math.isnan(p.min_cpk) else p.min_cpk))
+        best.best = True
+    return points

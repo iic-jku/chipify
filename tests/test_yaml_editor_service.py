@@ -7,17 +7,18 @@ Unit tests for chipify.uikit.services.yaml_editor_service.
 Covers:
 - get_params_dict: recognised key variants, falls back to ('params', {})
 - get_tests_dict: recognised key variants, normalises 'values' sub-block
-- gui_repr_param: string wrapping, pass-through for DSL/numeric strings
-- sync_form_to_yaml: round-trip preservation of measure:/typ:/unknown keys
+- parameter rows: YAML value <-> ParamForm for every stored form
+- sync_form_to_yaml: round-trip preservation of measure:/typ:/unknown keys,
+  signal rows and aliases
 """
 from __future__ import annotations
 
 import pytest
 from chipify.analyses import SCHEMA_KEY_TO_CLASS
+from chipify.uikit.services import yaml_editor_service as ye
 from chipify.uikit.services.yaml_editor_service import (
     get_params_dict,
     get_tests_dict,
-    gui_repr_param,
     sync_form_to_yaml,
 )
 
@@ -99,38 +100,101 @@ def test_get_tests_dict_missing() -> None:
     assert d == {}
 
 
-# ── gui_repr_param ────────────────────────────────────────────────────────────
+# ── Parameter rows: YAML value <-> ParamForm ──────────────────────────────────
 
-def test_gui_repr_param_range_string() -> None:
-    assert gui_repr_param("range(10)") == "range(10)"
+from chipify.schema import expand_parameter  # noqa: E402
+
+#: Every stored form, with the row it shows as. Each must expand to the same
+#: values from its row as from the YAML (checked below).
+_PARAM_CASES = [
+    ([-40, 27, 125], ye.ParamForm(values=["-40", "27", "125"])),
+    (["tt", "ss"], ye.ParamForm(values=["tt", "ss"])),
+    ([1.0e-14, 5.0e-14], ye.ParamForm(values=["1e-14", "5e-14"])),
+    (27, ye.ParamForm(values=["27"])),
+    ("tt", ye.ParamForm(values=["tt"])),
+    ("range(10)", ye.ParamForm(kind=ye.PARAM_STEP, start="0", stop="9", step="1")),
+    ("range(2, 11, 3)", ye.ParamForm(kind=ye.PARAM_STEP, start="2", stop="8", step="3")),
+    ("linspace(0.6, 0.9, 4)",
+     ye.ParamForm(kind=ye.PARAM_LINEAR, start="0.6", stop="0.9", points="4")),
+    ("logspace(0, 3, 4)",
+     ye.ParamForm(kind=ye.PARAM_LOG, start="1", stop="1000", points="4")),
+    ({"from": 1.62, "to": 1.98, "step": 0.18},
+     ye.ParamForm(kind=ye.PARAM_STEP, start="1.62", stop="1.98", step="0.18")),
+    ({"role": "design", "from": "1e-6", "to": "5e-6", "step": "1e-6"},
+     ye.ParamForm(role="design", kind=ye.PARAM_STEP, start="1e-6", stop="5e-6",
+                  step="1e-6")),
+    ({"from": 1.0e3, "to": 1.0e6, "points": 4, "scale": "log"},
+     ye.ParamForm(kind=ye.PARAM_LOG, start="1000.0", stop="1000000.0", points="4")),
+    ({"role": "design", "values": [0.5e-6, 1.0e-6]},
+     ye.ParamForm(role="design", values=["5e-07", "1e-06"])),
+]
 
 
-def test_gui_repr_param_numpy_string() -> None:
-    assert gui_repr_param("np.linspace(0, 1, 5)") == "np.linspace(0, 1, 5)"
+@pytest.mark.parametrize("raw, form", _PARAM_CASES)
+def test_a_stored_parameter_shows_as_its_row(raw, form) -> None:
+    assert ye.param_form_from_yaml(raw) == form
 
 
-def test_gui_repr_param_dsl_strings_unquoted() -> None:
-    assert gui_repr_param("linspace(0.6, 0.9, 4)") == "linspace(0.6, 0.9, 4)"
-    assert gui_repr_param("logspace(0, 2, 3)") == "logspace(0, 2, 3)"
+@pytest.mark.parametrize("raw, form", _PARAM_CASES)
+def test_a_row_writes_what_sweeps_the_same_values(raw, form) -> None:
+    """Writing a row back (after an edit elsewhere in it) keeps its values."""
+    written = ye.param_form_to_yaml(ye.param_form_from_yaml(raw))
+    values, role = expand_parameter("p", written)
+    expected, expected_role = expand_parameter("p", raw)
+    assert role == expected_role
+    assert len(values) == len(expected)
+    for got, want in zip(values, expected):
+        if isinstance(want, float):
+            assert got == pytest.approx(want)
+        else:
+            assert got == want
 
 
-def test_gui_repr_param_compact_floats() -> None:
-    assert gui_repr_param(1000000.0) == "1e+06"
-    assert gui_repr_param(0.75) == "0.75"
+def test_a_condition_list_is_written_as_a_plain_list() -> None:
+    form = ye.ParamForm(values=["27", " 1e-6", "tt", "", "true"])
+    assert ye.param_form_to_yaml(form) == [27, 1e-06, "tt", True]
 
 
-def test_gui_repr_param_numeric_string() -> None:
-    assert gui_repr_param("1.8") == "1.8"
+def test_a_design_parameter_is_written_as_a_flow_mapping() -> None:
+    from chipify.uikit.widgets.yaml_dumper import FlowDict
+    written = ye.param_form_to_yaml(
+        ye.ParamForm(role="design", kind=ye.PARAM_STEP, start="1e-6", stop="5e-6", step="1e-6"))
+    assert written == {"role": "design", "from": 1e-06, "to": 5e-06, "step": 1e-06}
+    assert list(written) == ["role", "from", "to", "step"] and isinstance(written, FlowDict)
+    assert ye.param_form_to_yaml(ye.ParamForm(role="design", values=["1", "2"])) == {
+        "role": "design", "values": [1, 2]}
 
 
-def test_gui_repr_param_plain_string_gets_quoted() -> None:
-    result = gui_repr_param("typical")
-    assert result == "'typical'"
+def test_linear_and_logarithmic_rows_write_points() -> None:
+    assert ye.param_form_to_yaml(ye.ParamForm(
+        kind=ye.PARAM_LINEAR, start="0", stop="1", points="5")) == {
+        "from": 0, "to": 1, "points": 5}
+    assert ye.param_form_to_yaml(ye.ParamForm(
+        kind=ye.PARAM_LOG, start="1e3", stop="1e6", points="4")) == {
+        "from": 1000.0, "to": 1000000.0, "points": 4, "scale": "log"}
 
 
-def test_gui_repr_param_non_string() -> None:
-    assert gui_repr_param(1.8) == "1.8"
-    assert gui_repr_param([1, 2]) == "[1, 2]"
+def test_a_value_no_type_can_show_is_kept_as_an_expression() -> None:
+    form = ye.param_form_from_yaml("range(n)")
+    assert form.kind == ye.PARAM_EXPRESSION and form.text == "range(n)"
+    assert ye.param_form_to_yaml(form) == "range(n)"
+    bad = {"role": "design", "from": 0, "to": 1}          # neither step nor points
+    form = ye.param_form_from_yaml(bad)
+    assert form.kind == ye.PARAM_EXPRESSION and form.role == "design"
+    assert ye.param_form_to_yaml(form) == bad
+
+
+def test_a_written_mapping_dumps_on_one_line() -> None:
+    import yaml
+
+    from chipify.uikit.widgets.yaml_dumper import ChipifyDumper, register
+    register()
+    value = ye.param_form_to_yaml(ye.ParamForm(
+        role="design", kind=ye.PARAM_STEP, start="1e-6", stop="5e-6", step="1e-6"))
+    text = yaml.dump({"parameters": {"W": value}}, Dumper=ChipifyDumper, sort_keys=False)
+    assert text == ("parameters:\n"
+                    "  W: {role: design, from: 1.0e-06, to: 5.0e-06, step: 1.0e-06}\n")
+    assert yaml.safe_load(text)["parameters"]["W"] == value
 
 
 # ── sync_form_to_yaml round-trip ──────────────────────────────────────────────
@@ -141,13 +205,8 @@ def _form_state(yaml_data: dict) -> tuple[list, list]:
     _, tests = get_tests_dict(yaml_data)
     skip = ("values", "measure", *SCHEMA_KEY_TO_CLASS)
 
-    param_vars = []
-    for k, v in params.items():
-        if isinstance(v, list):
-            val_str = ", ".join(str(x) for x in v)
-        else:
-            val_str = str(v)
-        param_vars.append({"key": _Var(str(k)), "val": _Var(val_str)})
+    # An untouched row hands back the value it was loaded with.
+    param_vars = [{"key": _Var(str(k)), "value": _Var(v)} for k, v in params.items()]
 
     test_vars = []
     for tb_name, tb_data in tests.items():
@@ -162,23 +221,28 @@ def _form_state(yaml_data: dict) -> tuple[list, list]:
             vtyp = v_data.get("vtyp", v_data.get("typ", ""))
             values.append({
                 "name": _Var(str(v_name)),
+                "alias": _Var(str(v_data.get("alias") or "")),
                 "vmin": _Var(str(vmin) if vmin is not None else ""),
                 "vmax": _Var(str(vmax) if vmax is not None else ""),
                 "vtyp": _Var(str(vtyp) if vtyp is not None else ""),
                 "orig_name": str(v_name),
             })
-        analysis_vars = {
-            key: _Var(", ".join(str(s) for s in tb_data.get(key, []))
-                      if isinstance(tb_data.get(key), list) else "")
-            for key in SCHEMA_KEY_TO_CLASS
-        }
+        signal_rows = []
+        for key in SCHEMA_KEY_TO_CLASS:
+            for entry in tb_data.get(key) or []:
+                signal, alias = ((entry["signal"], entry.get("alias", ""))
+                                 if isinstance(entry, dict) else (entry, ""))
+                signal_rows.append(_signal_row(key, signal, alias))
         test_vars.append({
             "tb_name": _Var(str(tb_name)),
             "values": values,
-            "tran_signals": analysis_vars["transient_signals"],
-            "analysis_signals": analysis_vars,
+            "signal_rows": signal_rows,
         })
     return param_vars, test_vars
+
+
+def _signal_row(kind: str, signal: str, alias: str = "") -> dict:
+    return {"kind": _Var(kind), "signal": _Var(signal), "alias": _Var(alias)}
 
 
 def _sample_yaml() -> dict:
@@ -196,7 +260,7 @@ def _sample_yaml() -> dict:
 
 
 def test_sync_writes_and_removes_noise_signals() -> None:
-    """The editor's Noise row owns ``noise_signals`` like the other analyses."""
+    """A Noise signal row owns ``noise_signals`` like the other analyses."""
     data = _sample_yaml()
     data["tests"]["tb_gain"]["noise_signals"] = ["onoise_spectrum"]
     pv, tv = _form_state(data)
@@ -204,15 +268,53 @@ def test_sync_writes_and_removes_noise_signals() -> None:
     assert out["tests"]["tb_gain"]["noise_signals"] == ["onoise_spectrum"]
     assert [v["orig_name"] for v in tv[0]["values"]] == ["gain", "custom_key"]
 
-    tv[0]["analysis_signals"]["noise_signals"] = _Var(
-        "onoise_spectrum, inoise_spectrum")
+    tv[0]["signal_rows"].append(_signal_row("noise_signals", "inoise_spectrum"))
     out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
     assert out["tests"]["tb_gain"]["noise_signals"] == [
         "onoise_spectrum", "inoise_spectrum"]
 
-    tv[0]["analysis_signals"]["noise_signals"] = _Var("")
+    tv[0]["signal_rows"] = [r for r in tv[0]["signal_rows"]
+                            if r["kind"].get() != "noise_signals"]
     out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
     assert "noise_signals" not in out["tests"]["tb_gain"]
+
+
+def test_sync_groups_signal_rows_by_analysis_in_row_order() -> None:
+    data = _sample_yaml()
+    pv, tv = _form_state(data)
+    tv[0]["signal_rows"] = [
+        _signal_row("transient_signals", "v(out)"),
+        _signal_row("ac_signals", "v(out)"),
+        _signal_row("transient_signals", "v(in)", alias="vin"),
+        _signal_row("transient_signals", ""),          # an empty row writes nothing
+        _signal_row("dc_signals", "i(vdd)", alias="i(vdd)"),  # alias = name: none
+    ]
+    tb = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)["tests"]["tb_gain"]
+    assert tb["transient_signals"] == ["v(out)", {"signal": "v(in)", "alias": "vin"}]
+    assert tb["ac_signals"] == ["v(out)"]
+    assert tb["dc_signals"] == ["i(vdd)"]
+    assert "noise_signals" not in tb
+
+
+def test_sync_keeps_an_aliased_signal_list_as_loaded() -> None:
+    data = _sample_yaml()
+    data["tests"]["tb_gain"]["transient_signals"] = [
+        "v(out)", {"signal": "v(in)", "alias": "vin"}]
+    pv, tv = _form_state(data)
+    tb = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)["tests"]["tb_gain"]
+    assert tb["transient_signals"] == ["v(out)", {"signal": "v(in)", "alias": "vin"}]
+
+
+def test_sync_writes_and_removes_a_measurement_alias() -> None:
+    data = _sample_yaml()
+    pv, tv = _form_state(data)
+    tv[0]["values"][0]["alias"] = _Var("gain_ol")
+    tb = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)["tests"]["tb_gain"]
+    assert tb["gain"]["alias"] == "gain_ol" and tb["gain"]["typ"] == 60.0
+
+    tv[0]["values"][0]["alias"] = _Var("gain")        # same as the testbench: none
+    tb = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)["tests"]["tb_gain"]
+    assert "alias" not in tb["gain"]
 
 
 def test_sync_preserves_measure_typ_and_unknown_keys() -> None:
@@ -258,10 +360,10 @@ def test_sync_clearing_bound_removes_it() -> None:
 
 
 def test_sync_keeps_dsl_params_intact() -> None:
-    # linspace/logspace contain commas — the sync must not comma-split them
-    # into a broken list (that silently corrupted datasheets on save).
+    # A row hands back its value whole: a linspace/logspace call (commas
+    # inside) once came back comma-split into a broken list.
     data = {"parameters": {"vincm": "linspace(0.6, 0.9, 4)"}, "tests": {}}
-    pv = [{"key": _Var("vincm"), "val": _Var("linspace(0.6, 0.9, 4)")}]
+    pv = [{"key": _Var("vincm"), "value": _Var("linspace(0.6, 0.9, 4)")}]
     out = sync_form_to_yaml(data, "parameters", "tests", pv, [], str)
     assert out["parameters"]["vincm"] == "linspace(0.6, 0.9, 4)"
 
@@ -269,7 +371,7 @@ def test_sync_keeps_dsl_params_intact() -> None:
 def test_sync_clearing_signals_removes_key() -> None:
     data = _sample_yaml()
     pv, tv = _form_state(data)
-    tv[0]["analysis_signals"]["ac_signals"] = _Var("")
+    tv[0]["signal_rows"] = []
     out = sync_form_to_yaml(data, "parameters", "tests", pv, tv, str)
     assert "ac_signals" not in out["tests"]["tb_gain"]
 

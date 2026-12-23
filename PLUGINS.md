@@ -440,7 +440,7 @@ Unlike the GUI plugin types above, engines are discovered by the **engine regist
 | Method | Required | Description |
 |--------|----------|-------------|
 | `generate_test_template(test) -> str` | yes | Produce the Jinja2-ready netlist template for one testbench. Runs once per testbench in the main process, before the sweep. Xschem-based engines can call `chipify.engines.xschem.run_xschem(...)`. |
-| `run(netlist, timeout_sec=10, test=None, analysis_tab_paths=None) -> (output, error)` | yes | Execute one rendered netlist. Runs **inside a worker process**: no GUI access, no shared state. Return `("MY_DATA: <v0> <v1> …", None)` on success (values in `test.value_lst` order) or `(None, "<error>")` on failure. Respect `timeout_sec` and poll `chipify.engines.abort.is_aborted()` while the simulator runs. |
+| `run(netlist, timeout_sec=10, test=None, analysis_tab_paths=None) -> (output, error)` | yes | Execute one rendered netlist. Runs **inside a worker process**: no GUI access, no shared state. Return `("MY_DATA: <v0> <v1> …", None)` on success (values in `test.value_lst` order) or `(None, "<error>")` on failure. Ask the simulator for `Value.source` and `Analysis.sources`, the testbench's names; `Value.name` / `Analysis.signals` may be an alias the simulator does not know. Respect `timeout_sec` and poll `chipify.engines.abort.is_aborted()` while the simulator runs. |
 | `resolve_netlist_paths(netlist, test=None) -> str` | provided | Base-class helper: rewrite relative `.include`/`.inc`/`.lib` (and `include`/`ahdl_include`/`load`) paths to absolute, anchored on the testbench's own directory. Call it on the raw deck in `generate_test_template` — chipify runs the deck from the scratch dir, so relative paths would otherwise resolve there. Bare filenames are left alone (they come from `work/` staging). Raises `NetlistPathError` if a path doesn't exist next to the testbench; the orchestrator records that on `test.template_error`. Override to a no-op if your simulator has its own include search path. |
 | `stage_extra_files()` | no | Hook to mirror engine-specific support files (compact models, …) into the scratch dir before the sweep. |
 | `run_log_tail(n_lines=25) -> str` | no | Tail of the last run's simulator log, attached to analysis-capture failure notes. |
@@ -660,10 +660,11 @@ Custom equations (from `settings.json` or `ExpressionPlugin`) append additional 
 | Attribute | Type | Description |
 |-----------|------|-------------|
 | `stim.params` | `dict[str, list]` | Parameter name → list of sweep values. |
+| `stim.design_params` | `list[str]` | The parameters marked `role: design`, in datasheet order (each combination of their values is a design point). |
 | `stim.tests` | `list[Test]` | One `Test` per testbench block in the YAML. |
 | `stim.tests[i].tb_path` | `str` | Testbench identifier (used as column prefix). |
-| `stim.tests[i].value_lst` | `list[Value]` | Measurement specs (`Value.name`, `Value.vmin`, `Value.vtyp`, `Value.vmax`). |
-| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac/noise, `.signals`). |
+| `stim.tests[i].value_lst` | `list[Value]` | Measurement specs (`Value.name`, `Value.vmin`, `Value.vtyp`, `Value.vmax`). `Value.name` is chipify's name for the result (its `alias:` when set, the result column); `Value.source` is the testbench's name for it. |
+| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac/noise, `.signals` = chipify's names and CSV columns, `.sources` = the testbench's names). |
 | `stim.tests[i].measure` | `dict[str, str]` | `measure:` expressions from the YAML. |
 
 TabPlugins should prefer `context.specs()` over walking `stim` directly — it returns the same information as a stable, JSON-serializable dict.

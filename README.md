@@ -42,7 +42,8 @@ a plugin system for custom plots, reports, and expressions.
 
 - **Parallel sweeps** — multiprocessing pool runs Monte-Carlo / corner cases across all cores.
 - **Datasheet-driven** — describe parameters, tests, and pass/fail specs in a single YAML file.
-- **Range DSL** — `range`, `linspace`, and `logspace` parameter sweeps (safely parsed, no `eval`).
+- **Sweep ranges** — lists, `from`/`to`/`step` and `from`/`to`/`points` (linear or logarithmic) ranges picked by type in the GUI, plus the `range`, `linspace` and `logspace` DSL (safely parsed, no `eval`).
+- **Design parameters** — mark device dimensions such as W or L as design parameters and get the yield of every design point.
 - **Yield & statistics** — pass/fail yield, histograms with distribution fits, corner yield matrices.
 - **Safe custom expressions** — derive new metrics with a sandboxed evaluator (no arbitrary code execution).
 - **Reports** — export to PDF, Markdown, and LaTeX; PNG/SVG plot exporters.
@@ -237,6 +238,36 @@ absolute or relative path, e.g.:
 
 Any key that is missing or blank falls back to its default. Paths are resolved
 when Chipify starts, so changes take effect on the next launch.
+
+### Sweep parameters, design parameters and result names
+
+The Datasheet Editor's *Sweep Parameters* tab writes these for you; in the
+YAML a parameter is a list, a single value, a range-DSL string, or a mapping:
+
+```yaml
+parameters:
+  temp: [-40, 27, 125]                                   # list
+  seed: range(100)                                       # range DSL
+  vdd:  {from: 1.62, to: 1.98, step: 0.18}               # step, end value included
+  fin:  {from: 1.0e3, to: 1.0e6, points: 4, scale: log}  # points: lin (default) or log
+  W_M1: {role: design, from: 1.0e-6, to: 5.0e-6, step: 1.0e-6}
+  L_M1: {role: design, values: [0.5e-6, 1.0e-6]}
+```
+
+`role: design` marks a design parameter (a device's W or L) as opposed to a
+condition (temperature, supply, corner, seed, the default). Every combination
+of the design parameters' values is a design point: the Measurements tab, the
+PDF and the Markdown report show the yield of each, over all conditions.
+
+A testbench result can get its own name in chipify with `alias:`; the
+simulator is still asked for the testbench's name:
+
+```yaml
+tests:
+  tb_amp:
+    gain: {min: 40, alias: gain_ol}                       # column, specs, plots: gain_ol
+    transient_signals: [v(out), {signal: v(in), alias: vin}]
+```
 
 ### Importing SPICE netlists (skip schematic entry)
 

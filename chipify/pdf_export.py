@@ -208,6 +208,11 @@ def _add_cover(pdf: PdfPages, df: pd.DataFrame, yaml_path, rows, stim, sim_durat
         ("Simulation Duration", dur_txt),
         ("Swept Parameters",    swept_txt),
     ]
+    design = list(getattr(stim, "design_params", None) or [])
+    if design:
+        design_txt = ", ".join(design)
+        meta.append(("Design Parameters",
+                     design_txt if len(design_txt) <= 72 else design_txt[:69] + "…"))
     lx, rx = 0.04, 0.38
     for i, (lbl, val) in enumerate(meta):
         y = 0.885 - i * 0.030
@@ -424,6 +429,93 @@ def _add_table(pdf: PdfPages, rows: list, valid_df: pd.DataFrame, stim):
             else:
                 fig.text(0.5, 0.12, "All runs passed specifications.",
                          ha="center", va="center", fontsize=12, color=GREEN, weight="bold")
+
+        pdf.savefig(fig)
+        plt.close(fig)
+
+
+# ── Section 2a: Yield per design point ────────────────────────────────────────
+
+def _add_design_points(pdf: PdfPages, points: list):
+    """One row per design point: its runs, yield, min Cpk and status.
+
+    Only for datasheets that mark parameters ``role: design``. The cover's
+    global yield pools every design point; this page compares them.
+    """
+    if not points:
+        return
+    names = list(points[0].values)
+    STATS = ["Runs", "Passed", "Yield", "Min Cpk", "Status"]
+    stat_w = [0.08, 0.08, 0.10, 0.09, 0.09]
+    name_w = min(0.20, (0.84 - sum(stat_w)) / len(names))
+    HEADERS = names + STATS
+    COL_W = [name_w] * len(names) + stat_w
+    X0 = (1.0 - sum(COL_W)) / 2.0
+    ROWS_PP = 16
+    ROW_H = 0.82 / (ROWS_PP + 1.5)
+    yield_col = len(names) + STATS.index("Yield")
+    pages = math.ceil(len(points) / ROWS_PP)
+
+    for pg in range(pages):
+        chunk = points[pg * ROWS_PP: (pg + 1) * ROWS_PP]
+        fig = plt.figure(figsize=A4, facecolor="white")
+        _page_header(fig, f"Design Points  ({pg + 1} / {pages})")
+        ax = fig.add_axes([ML, MB, 1 - 2 * ML, 0.885])
+        ax.axis("off")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        fig.text(0.5, 0.922, "Yield per Design Point",
+                 ha="center", va="center", fontsize=13, weight="bold", color=DGRAY)
+
+        hdr_y = 0.94
+        x = X0
+        for txt, w in zip(HEADERS, COL_W):
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (x, hdr_y - ROW_H * 0.5), w - 0.002, ROW_H,
+                boxstyle="square,pad=0", facecolor=BLUE,
+                edgecolor="white", linewidth=0.6,
+                clip_on=False, transform=ax.transData,
+            ))
+            ax.text(x + w / 2, hdr_y, txt, ha="center", va="center",
+                    fontsize=8.5, color="white", weight="bold")
+            x += w
+
+        for ri, p in enumerate(chunk):
+            y = hdr_y - ROW_H * (ri + 1)
+            row_bg = LGRAY if ri % 2 == 0 else "white"
+            cells = ([_meas.fmt_eng(v) for v in p.values.values()]
+                     + [str(p.runs), str(p.passed),
+                        ("★ " if p.best else "") + f"{p.yield_pct:.1f} %",
+                        p.min_cpk_str, p.status])
+            x = X0
+            for ci, (txt, w) in enumerate(zip(cells, COL_W)):
+                if ci == yield_col:
+                    fc = _yield_bg(p.yield_pct)
+                elif ci == yield_col + 1:
+                    fc = _cpk_cell_bg(p.min_cpk)
+                elif ci == len(cells) - 1:
+                    fc = _STATUS_BG.get(p.status, LRED)
+                else:
+                    fc = row_bg
+                ax.add_patch(mpatches.FancyBboxPatch(
+                    (x, y - ROW_H * 0.5), w - 0.002, ROW_H,
+                    boxstyle="square,pad=0", facecolor=fc,
+                    edgecolor=MGRAY, linewidth=0.4,
+                    clip_on=False, transform=ax.transData,
+                ))
+                bold = ci == len(cells) - 1 or (ci == yield_col and p.best)
+                tc = _STATUS_FG.get(p.status, RED) if ci == len(cells) - 1 else DGRAY
+                ax.text(x + w / 2, y, txt, ha="center", va="center", fontsize=8,
+                        color=tc, weight="bold" if bold else "normal")
+                x += w
+
+        if pg == pages - 1:
+            note_y = hdr_y - ROW_H * (len(chunk) + 1.2)
+            ax.text(X0, note_y, textwrap.fill(
+                "Yield of a design point: the share of its runs, over every "
+                "condition, that met every spec. ★ marks the best design point "
+                "(highest yield, then highest min Cpk).", width=100),
+                ha="left", va="top", fontsize=8, color=DGRAY)
 
         pdf.savefig(fig)
         plt.close(fig)
@@ -842,11 +934,13 @@ def generate_pdf_report(df, stim, yaml_path, out_dir, sim_duration_sec=None,
     # what made a wholly failed sweep render as a clean PASS.
     rows     = _meas.measurement_rows(prepared, stim)
     errors   = _meas.error_rows(prepared, stim)
+    points   = _meas.design_points(prepared, stim)
     placements = []
 
     with mpl.rc_context(_PDF_RCPARAMS), PdfPages(pdf_path) as pdf:
         _add_cover(pdf, prepared, yaml_path, rows, stim, sim_duration_sec=sim_duration_sec)
         _add_table(pdf, rows, valid_df, stim)
+        _add_design_points(pdf, points)
         _add_errors(pdf, errors)
         if cfg_plots:
             # "Exactly the plots the datasheet asks for": the automatic

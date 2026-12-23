@@ -21,6 +21,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when the tab is shown, on a worker thread; an imported netlist
   (`source: netlist`), a missing xschem or a PySide6 without QtSvg gets a
   message instead of a picture.
+- **The Datasheet Editor has a tab bar**: *Sweep Parameters*, *Testbenches*,
+  *Equations* and *Reports*, instead of three columns side by side and a
+  Reports dialog. Each part gets the full width, so no field is cut off.
+- **Design parameters and yield per design point.** A sweep parameter is a
+  *condition* (temperature, supply, corner, seed: what every design has to
+  survive) or a *design parameter* (a device's W or L: what picks the
+  design), `role: design` in the datasheet. Every combination of the design
+  parameters' values is one design point. The Measurements tab lists them
+  with their runs, yield, smallest Cpk and status, marks the best one (highest
+  yield, then highest Cpk), and its *Design point* selector shows the results
+  of one point in every table below. The PDF and Markdown reports get the
+  same table, and the PDF cover names the design parameters. The overall
+  yield and `--strict` still pool every run.
+- **Sweep ranges without typing a range DSL.** Each parameter row has a type:
+  *List* (one field per value, no quotes for text), *Step* (from, to, step,
+  the end value included), *Linear* or *Logarithmic* (from, to, number of
+  points; the logarithmic bounds are values, not exponents). The row shows how
+  many values it sweeps and from what to what, flags a field that holds no
+  number and states what is wrong with the range; a line below the rows shows
+  the number of cases. The datasheet gets a mapping form for this,
+  `vdd: {from: 1.62, to: 1.98, step: 0.18}`,
+  `fin: {from: 1.0e3, to: 1.0e6, points: 4, scale: log}`,
+  `W: {role: design, values: [1.0e-6, 2.0e-6]}`. Lists, scalars and
+  `range`/`linspace`/`logspace` strings stay valid; the editor leaves a
+  parameter as it was written until it is edited.
+- **Aliases for testbench results.** A measurement may carry `alias:` and a
+  captured signal may be written `{signal: v(in), alias: vin}`: the simulator
+  is still asked for the testbench's name, and chipify uses the alias
+  everywhere else (result columns, specs, equations, plots, reports, waveform
+  CSV columns). Two testbenches that measure a value of the same name can now
+  run in one datasheet when one of them gets an alias.
+- **Captured signals are a list** in the Testbenches tab, like the
+  measurements: one row per signal with its analysis (Transient, DC Sweep,
+  AC / Bode, Noise), its name and an optional alias, and *+ Add Signal*.
 - **Waveform plots load without freezing the window.** The Plots tab and a
   dashboard *Plots* cell read the per-run CSVs on a worker thread and draw the
   curves in batches, so the GUI keeps responding while a large overlay loads
@@ -106,8 +140,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first file's.
 - The Reports dialog offers only swept inputs for a `corner_yield` plot's
   `x` and `y`, not every column.
+- The Reports dialog is the Datasheet Editor's *Reports* tab. Its edits are
+  part of the datasheet like those of the other tabs: *Save Datasheet* writes
+  them, the unsaved-changes prompt and the save before a run include them.
+  *Generate now* saves the datasheet first.
+- *+ Add Parameter* picks a free name (`new_param_1`, …); a second click used
+  to replace the first new parameter.
 
 ### Fixed
+- *Generate Reports* rendered the `reports:` block the datasheet had when the
+  run was loaded, so a block edited and saved since then (also through the
+  Reports dialog's *Generate now*) was ignored. It reads the block from the
+  results' datasheet now.
+- The Measurements tab's *Simulation Errors* table was never cleared: every
+  refresh, one per live chunk during a run, appended the same errors again.
 - A waveform overlay drew at most 500 runs: "First N" with N = 1200 (or a
   report's `runs: first:1200`) silently drew the first 500. Every selected run
   is drawn now.

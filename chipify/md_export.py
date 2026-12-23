@@ -57,6 +57,23 @@ def _md_table(rows) -> str:
     return "\n".join(lines)
 
 
+def _md_design_points(points) -> str:
+    """Yield per design point; ★ marks the best one."""
+    names = list(points[0].values)
+    lines = [
+        "| " + " | ".join(names) + " | Runs | Passed | Yield | Min Cpk | Status |",
+        "|" + "---|" * (len(names) + 5),
+    ]
+    for p in points:
+        star = " ★" if p.best else ""
+        lines.append(
+            "| " + " | ".join(_meas.fmt_eng(v) for v in p.values.values())
+            + f" | {p.runs} | {p.passed} | {p.yield_pct:.1f}%{star} | {p.min_cpk_str} "
+            f"| {p.status} |"
+        )
+    return "\n".join(lines)
+
+
 # ── public API ────────────────────────────────────────────────────────────────
 
 def generate_md_report(
@@ -112,6 +129,9 @@ def generate_md_report(
         lines.append(f"| **Duration** | {sim_duration_sec:.1f} s |")
     if swept:
         lines.append(f"| **Swept** | {', '.join(swept)} |")
+    design = list(getattr(stim, "design_params", None) or [])
+    if design:
+        lines.append(f"| **Design Parameters** | {', '.join(f'`{d}`' for d in design)} |")
     lines += [
         "",
         "## Measurement Results",
@@ -119,6 +139,19 @@ def generate_md_report(
         _md_table(rows),
         "",
     ]
+
+    points = _meas.design_points(prepared, stim)
+    if points:
+        lines += [
+            "## Design Points",
+            "",
+            "Yield of a design point: the share of its runs, over every condition, "
+            "that met every spec. ★ marks the best one (highest yield, then highest "
+            "min Cpk).",
+            "",
+            _md_design_points(points),
+            "",
+        ]
 
     # Per-param fail details
     fails = [r for r in rows if r.status == _meas.STATUS_FAIL]

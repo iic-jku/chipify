@@ -227,8 +227,13 @@ def _eval_scalar_measures(test, sample: dict, params: dict) -> None:
         k: v for k, v in {**params, **sample}.items()
         if isinstance(v, (int, float)) and not isinstance(v, bool)
     }
+    # An entry named like a measurement's testbench name defines that
+    # measurement (the VACASK path computed it already); with an alias the
+    # result is stored under the alias, so the entry's own name is not in
+    # the sample and must not be evaluated a second time as a column.
+    defined = {getattr(v, "source", v.name) for v in test.value_lst}
     for name, expr in measures.items():
-        if name in sample:
+        if name in sample or name in defined:
             continue
         try:
             val = default_evaluator.evaluate_spice_measure(expr, namespace)

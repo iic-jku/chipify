@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Santiago Hofwimmer
 """
-measurements_tab.py – Results overview in three stacked sections.
+measurements_tab.py – Results overview in stacked sections.
 
+0. **Design points** – only when the datasheet marks parameters ``role:
+   design``: one row per combination of their values with its runs, yield,
+   min Cpk and status. The "Design point" selector (or a click on a row)
+   narrows every section below to that point's runs.
 1. **Parameter results** – one row per spec'd parameter (sim min/typ/max, spec
    limits, Cpk, sigma, pass/fail).
 2. **Equation results** – one row per applied scalar (custom) equation
@@ -30,6 +34,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -47,6 +52,7 @@ from chipify.gui_qt import theme
 from chipify.uikit.services import measurements as _meas
 from chipify.uikit.state import AppState
 from chipify.gui_qt.services.throttle import Throttle
+from chipify.gui_qt.widgets.helpers import compact_combo, deferred
 
 log = logging.getLogger("chipify.gui_qt.tabs.measurements")
 
@@ -70,14 +76,12 @@ _STATUS_COLORS = {
     _meas.STATUS_ERROR: _ERROR_COLOR,
 }
 
+_fmt_conditions = _meas.fmt_conditions
 
-def _fmt_conditions(conditions: dict) -> str:
-    """Compact 'name=value, …' rendering of a worst-case run's sweep point."""
-    parts = []
-    for key, val in conditions.items():
-        txt = f"{val:g}" if isinstance(val, float) else str(val)
-        parts.append(f"{key}={txt}")
-    return ", ".join(parts)
+#: Columns of the design-point table after one column per design parameter.
+_POINT_COLUMNS = ["Runs", "Passed", "Yield", "Min Cpk", "Status"]
+#: The design-point selector's entry for the whole sweep.
+ALL_RUNS = "All runs"
 
 
 class MeasurementsTab(QWidget):
@@ -86,6 +90,14 @@ class MeasurementsTab(QWidget):
     def __init__(self, app_state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._state = app_state
+        #: Values of the selected design point; None shows every run.
+        self._point: dict | None = None
+        #: The design points on screen. Combo and table items carry positions
+        #: into this list, not the dicts: Qt stores a dict as a QVariantMap,
+        #: which sorts its keys, so W=…, L=… came back as L=…, W=….
+        self._points: list = []
+        #: The datasheet the selection belongs to; another one resets it.
+        self._point_owner: str | None = None
         self._build_ui()
 
         # Live chunks can arrive rapidly; coalesce table rebuilds.
@@ -102,7 +114,30 @@ class MeasurementsTab(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(6)
 
-        layout.addWidget(self._heading("PARAMETER RESULTS"))
+        # Shown only when the datasheet marks parameters ``role: design``.
+        self.points_heading = self._heading("DESIGN POINTS")
+        layout.addWidget(self.points_heading)
+        self.points_tree = self._make_tree(_POINT_COLUMNS)
+        self.points_tree.itemClicked.connect(self._on_point_clicked)
+        layout.addWidget(self.points_tree, stretch=2)
+        self.points_heading.hide()
+        self.points_tree.hide()
+
+        results_row = QHBoxLayout()
+        results_row.addWidget(self._heading("PARAMETER RESULTS"))
+        results_row.addStretch(1)
+        self.point_label = QLabel("Design point")
+        self.point_label.setObjectName("Muted")
+        results_row.addWidget(self.point_label)
+        self.point_combo = compact_combo(QComboBox(), 28)
+        self.point_combo.setToolTip(
+            "Show the results of one design point (one combination of the design "
+            "parameters' values) or of all runs.")
+        self.point_combo.currentIndexChanged.connect(deferred(self._on_point_selected))
+        results_row.addWidget(self.point_combo)
+        self.point_label.hide()
+        self.point_combo.hide()
+        layout.addLayout(results_row)
         self.tree = self._make_tree(_PARAM_COLUMNS)
         layout.addWidget(self.tree, stretch=3)
 
@@ -189,13 +224,30 @@ class MeasurementsTab(QWidget):
         self.refresh(self._state.active_df, self._state.current_stim)
 
     def refresh(self, df, stim) -> None:
-        """Rebuild all three sections from *df* / *stim*."""
+        """Rebuild every section from *df* / *stim*.
+
+        With design parameters, the selected design point filters the frame
+        first, so every table below the design-point table shows that point.
+        """
         self.tree.clear()
         self.eq_tree.clear()
         self.worst_tree.clear()
+        # Never cleared before, so every refresh (one per live chunk) appended
+        # the errors again; switching design points made that obvious.
+        self.error_tree.clear()
         if df is None or stim is None:
+            self._show_points([])
             self.status_label.setText("Run a simulation to see results…")
             return
+
+        owner = str(getattr(stim, "yaml_path", "") or "")
+        if owner != self._point_owner:
+            self._point_owner, self._point = owner, None
+        self._show_points(_meas.design_points(df, stim))
+        point_label = ""
+        if self._point is not None:
+            df = _meas.design_point_frame(df, self._point)
+            point_label = _meas.fmt_conditions(self._point)
 
         valid_df = _dl.valid_rows(df)
         total = len(df)
@@ -219,7 +271,71 @@ class MeasurementsTab(QWidget):
         errors = _meas.error_rows(df, stim)
         self._fill_error_rows(errors)
 
-        self._update_status(rows, worst, errors, valid, total)
+        self._update_status(rows, worst, errors, valid, total, point=point_label)
+
+    # ── Design points ─────────────────────────────────────────────────────────
+
+    def _show_points(self, points) -> None:
+        """Fill the design-point table and selector; both hide without points."""
+        for widget in (self.points_heading, self.points_tree,
+                       self.point_label, self.point_combo):
+            widget.setVisible(bool(points))
+        self._points = list(points)
+        if self._point is not None and not any(p.values == self._point for p in points):
+            self._point = None  # gone from the data on screen
+
+        self.point_combo.blockSignals(True)
+        self.point_combo.clear()
+        self.point_combo.addItem(ALL_RUNS, -1)
+        for i, p in enumerate(points):
+            self.point_combo.addItem(p.label, i)
+        selected = next((i + 1 for i, p in enumerate(points) if p.values == self._point), 0)
+        self.point_combo.setCurrentIndex(selected)
+        self.point_combo.blockSignals(False)
+
+        self.points_tree.clear()
+        if not points:
+            return
+        names = list(points[0].values)
+        columns = names + _POINT_COLUMNS
+        self.points_tree.setColumnCount(len(columns))
+        self.points_tree.setHeaderLabels(columns)
+        header = self.points_tree.header()
+        for i in range(len(columns)):
+            header.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        status_col = len(columns) - 1
+        for i, p in enumerate(points):
+            item = QTreeWidgetItem(
+                [_meas.fmt_param_value(v) for v in p.values.values()]
+                + [str(p.runs), str(p.passed), f"{p.yield_pct:.1f} %",
+                   p.min_cpk_str, p.status])
+            for col in range(len(names), len(columns)):
+                item.setTextAlignment(col, Qt.AlignCenter)
+            item.setForeground(status_col, QBrush(_STATUS_COLORS.get(p.status, _FAIL_COLOR)))
+            item.setData(0, Qt.UserRole, i)
+            if p.best:
+                yield_col = len(names) + _POINT_COLUMNS.index("Yield")
+                item.setText(yield_col, f"★ {p.yield_pct:.1f} %")
+                item.setToolTip(yield_col, "Best design point: highest yield, "
+                                           "then highest min Cpk.")
+            self.points_tree.addTopLevelItem(item)
+            if p.values == self._point:
+                item.setSelected(True)
+
+    def _on_point_selected(self, index: int) -> None:
+        if index < 0:
+            return
+        position = self.point_combo.itemData(index)
+        self._point = (self._points[position].values
+                       if isinstance(position, int) and 0 <= position < len(self._points)
+                       else None)
+        self._refresh_from_state()
+
+    def _on_point_clicked(self, item, _column: int = 0) -> None:
+        """A click on a design point shows its results below."""
+        position = item.data(0, Qt.UserRole)
+        if isinstance(position, int):
+            self.point_combo.setCurrentIndex(position + 1)  # after "All runs"
 
     def _fill_parameter_rows(self, rows) -> None:
         if not rows:
@@ -308,7 +424,8 @@ class MeasurementsTab(QWidget):
         item.setForeground(0, QBrush(_MUTED_COLOR))
         tree.addTopLevelItem(item)
 
-    def _update_status(self, rows, worst, errors, valid: int, total: int) -> None:
+    def _update_status(self, rows, worst, errors, valid: int, total: int,
+                       point: str = "") -> None:
         if not rows:
             self.status_label.setText(
                 "Loaded data does not match the current datasheet specifications."
@@ -335,6 +452,8 @@ class MeasurementsTab(QWidget):
         elif worst:
             parts.append(f"{len(worst)} with out-of-spec outliers")
         parts.append(f"{valid}/{total} valid runs")
+        if point:
+            parts.insert(0, f"Design point {point}")
         self.status_label.setText("   ·   ".join(parts))
 
         # Surface the distinct failures inline so debugging a broken testbench

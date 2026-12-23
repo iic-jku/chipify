@@ -1,30 +1,31 @@
 # Copyright (c) 2026 Santiago Hofwimmer
 """
-reports_dialog.py – Edit a datasheet's ``reports:`` block.
+reports_panel.py – The Datasheet Editor's Reports tab: the ``reports:`` block.
 
 Chipify's paradigm is that a datasheet is fully buildable from the GUI; this is
 the form for the block that declares which figures and reports a run produces.
-Opened from the Datasheet Editor, and persisted through
-``editor_tab.set_document_key("reports", …)`` — the same call the equations
-panel uses, so there is exactly one writer for top-level datasheet keys.
+
+Edits write through into the editor's document (``current_yaml_data``), like
+every other tab of the form, and are saved with **Save Datasheet**; so the
+unsaved-changes prompt and the save before a run cover them as well. Only edits
+the user makes write through: filling a field with the value a combo shows
+(``_commit_displayed``) changes the panel's own config, so looking at a plot
+never marks the datasheet edited.
 
 The per-plot form is **generated from** :data:`chipify.reports.PLOT_TYPES`
 rather than hand-written per type: the registry already declares each type's
 required and optional keys, so a new plot type gets a GUI for free and this
-dialog never becomes a second place that knows the plot vocabulary.
+panel never becomes a second place that knows the plot vocabulary.
 """
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -42,7 +43,7 @@ from chipify.reports import PLOT_TYPES, PlotSpec, ReportsConfig
 from chipify.uikit.services import transient_loader as _tl
 from chipify.uikit.services import yaml_editor_service as _ye
 
-log = logging.getLogger("chipify.gui_qt.reports_dialog")
+log = logging.getLogger("chipify.gui_qt.reports_panel")
 
 _FIT_CURVES = ["Gauss (Normal)", "KDE (Smoothed)", "Uniform",
                "Log-Normal", "Exponential", "Chi-Squared", "None"]
@@ -65,42 +66,59 @@ _FIELD_KIND: dict[str, str] = {
 
 
 class _Choices:
-    """Names offered by the dialog's dropdowns.
+    """Names offered by the panel's dropdowns.
 
-    Prefers the loaded results (so the lists match what a plot can actually
-    reference) and falls back to the datasheet itself, because a `reports:`
-    block must be buildable before the first simulation has ever run.
+    Takes the loaded results (so the lists hold what a plot can actually
+    reference) and the datasheet as the editor shows it (*draft*), because a
+    `reports:` block must be buildable before the first simulation has ever
+    run, and a measurement or alias just added in the Testbenches tab must be
+    offered before the next run.
     """
 
-    def __init__(self, df, stim) -> None:
-        self.stim = stim
+    def __init__(self, df, stim, draft=None) -> None:
+        self._stims = [s for s in (draft, stim) if s is not None]
+        self.stim = self._stims[0] if self._stims else None
         self.measurements: list[str] = []
-        for test in getattr(stim, "tests", None) or []:
-            for val in getattr(test, "value_lst", None) or []:
-                if val.name not in self.measurements:
-                    self.measurements.append(val.name)
-            for name in (getattr(test, "measure", None) or {}):
-                if name not in self.measurements:
-                    self.measurements.append(name)
+        for source in self._stims:
+            for test in getattr(source, "tests", None) or []:
+                values = getattr(test, "value_lst", None) or []
+                for val in values:
+                    if val.name not in self.measurements:
+                        self.measurements.append(val.name)
+                # A measure: entry named like a value's testbench name defines
+                # that value (stored under its alias), so it has no column.
+                defining = {getattr(v, "source", v.name) for v in values}
+                for name in (getattr(test, "measure", None) or {}):
+                    if name not in self.measurements and name not in defining:
+                        self.measurements.append(name)
 
-        self.sweeps = [str(p) for p in (getattr(stim, "params", None) or {})]
-        if df is not None:
+        self.sweeps = list(dict.fromkeys(
+            str(p) for source in self._stims for p in (getattr(source, "params", None) or {})))
+        if df is not None and stim is not None:
             cols = _dl.compute_plot_cols(df, stim)
-            self.sweeps = cols.sweep_params or self.sweeps
+            if cols.sweep_params:
+                # A parameter only the draft has is not in the run yet.
+                new = [p for p in (getattr(draft, "params", None) or {})
+                       if p not in (getattr(stim, "params", None) or {})]
+                self.sweeps = list(dict.fromkeys(cols.sweep_params + new))
             for c in cols.output_cols:
                 if c not in self.measurements:
                     self.measurements.append(c)
         # Scalar-equation results are plottable too. A loaded run carries them
         # as columns (above); before the first run they come from the datasheet.
-        for eq in getattr(stim, "equations", None) or []:
-            name = str((eq or {}).get("name") or "").strip()
-            if name and name not in self.measurements:
-                self.measurements.append(name)
+        for source in self._stims:
+            for eq in getattr(source, "equations", None) or []:
+                name = str((eq or {}).get("name") or "").strip()
+                if name and name not in self.measurements:
+                    self.measurements.append(name)
         self.columns = list(dict.fromkeys(self.sweeps + self.measurements))
 
     def signals(self, plot_type: str) -> list[str]:
         kind = PLOT_TYPES[plot_type].kind
-        return _tl.list_kind_signals(self.stim, kind) if kind else []
+        if not kind:
+            return []
+        return list(dict.fromkeys(
+            sig for source in self._stims for sig in _tl.list_kind_signals(source, kind)))
 
 
 def _format_names() -> list[str]:
@@ -110,58 +128,119 @@ def _format_names() -> list[str]:
     return sorted(dict.fromkeys(exts)) + [LATEX_FORMAT]
 
 
-class ReportsDialog(QDialog):
-    """Form for the datasheet's ``reports:`` block."""
+class ReportsPanel(QWidget):
+    """The Reports tab: the datasheet's ``reports:`` block."""
 
     def __init__(self, editor_tab, app_state, parent: QWidget | None = None) -> None:
-        super().__init__(parent or editor_tab)
+        super().__init__(parent)
         self._editor = editor_tab
         self._state = app_state
-        self._choices = _Choices(app_state.current_df, self._stim_for_choices())
-        self._config: ReportsConfig = self._load_config()
+        self._choices = _Choices(None, None)
+        self._config = ReportsConfig()
         self._fields: dict[str, QWidget] = {}
-
-        self.setWindowTitle("Reports — plots and documents to generate")
-        self.setMinimumWidth(720)
+        #: Set while the panel fills its own widgets: those are not edits.
+        self._loading = False
         self._build_ui()
-        self._refresh_plot_list()
+        self.reload()
+        app_state.data_changed.connect(self._on_data_changed)
 
-    def _stim_for_choices(self):
-        """Where the dropdown names come from.
+    def _draft_stim(self):
+        """The datasheet as the editor shows it, through the schema validator.
 
-        The loaded run when there is one, else the datasheet open in the editor
-        — a `reports:` block has to be buildable before the first simulation has
-        ever run, which is the whole point of configuring it in the GUI. Parsed
-        through the schema validator so the names match what a run would see.
+        Names then match what a run would see, aliases included. None while the
+        draft is invalid: the panel still opens and offers what it can.
         """
-        stim = self._state.current_stim
-        if stim is not None:
-            return stim
         try:
             from chipify.schema import validate_datasheet
-            return validate_datasheet(self._editor.current_yaml_data or {})
+            return validate_datasheet(self._editor.current_document())
         except Exception as exc:  # noqa: BLE001 — an invalid draft still opens
             log.debug("Could not derive names from the datasheet: %s", exc)
             return None
 
-    # ── Load / save ───────────────────────────────────────────────────────────
+    # ── Load / write through ──────────────────────────────────────────────────
+
+    def reload(self) -> None:
+        """Show the document's ``reports:`` block (after a load or Raw→Form)."""
+        self._loading = True
+        try:
+            self._config = self._load_config()
+            self._choices = _Choices(self._state.current_df, self._state.current_stim,
+                                     self._draft_stim())
+            for fmt, box in self.format_checks.items():
+                box.setChecked(fmt in self._config.formats)
+            self.chk_pdf.setChecked(self._config.pdf)
+            self.chk_md.setChecked(self._config.markdown)
+            self.per_page_combo.setCurrentText(str(self._config.plots_per_page))
+            self._refresh_plot_list()
+        finally:
+            self._loading = False
+
+    def refresh_choices(self) -> None:
+        """Rebuild the dropdown names (tab shown, results loaded)."""
+        self._loading = True
+        try:
+            self._choices = _Choices(self._state.current_df, self._state.current_stim,
+                                     self._draft_stim())
+            self._build_detail(self._current())
+        finally:
+            self._loading = False
+
+    def _on_data_changed(self, *_a, **_kw) -> None:
+        self.refresh_choices()
 
     def _load_config(self) -> ReportsConfig:
         try:
-            return _ye.reports_to_config(self._editor.current_yaml_data or {})
+            config = _ye.reports_to_config(self._editor.current_yaml_data or {})
         except Exception as exc:  # noqa: BLE001 — a bad block must still open
             log.warning("Could not parse the reports block: %s", exc)
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self, "Reports",
-                f"The datasheet's 'reports:' block could not be read and will "
-                f"be replaced if you save:\n\n{exc}")
+            self.message.setText(
+                "The datasheet's 'reports:' block could not be read. Your next "
+                f"change here replaces it.\n{exc}")
+            self.message.show()
             return ReportsConfig()
+        self.message.hide()
+        return config
+
+    def _write_through(self) -> None:
+        """Put the panel's block into the editor's document (saved with it)."""
+        if self._loading:
+            return
+        data = self._editor.current_yaml_data
+        if not isinstance(data, dict):
+            return
+        block = _ye.config_to_reports(self._collect())
+        if block is None:
+            data.pop("reports", None)
+        else:
+            data["reports"] = block
+        self.message.hide()
 
     # ── Layout ────────────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+
+        hdr = QHBoxLayout()
+        title = QLabel("REPORTS")
+        title.setObjectName("Heading")
+        hdr.addWidget(title)
+        hint = QLabel("Plots and documents a run generates. Saved with the datasheet.")
+        hint.setObjectName("Muted")
+        hdr.addWidget(hint)
+        hdr.addStretch(1)
+        self.btn_generate = QPushButton("Generate now")
+        self.btn_generate.setToolTip(
+            "Save the datasheet, then render these reports for the loaded results.")
+        self.btn_generate.clicked.connect(self._generate_now)
+        hdr.addWidget(self.btn_generate)
+        root.addLayout(hdr)
+
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        self.message.setObjectName("Muted")
+        self.message.hide()
+        root.addWidget(self.message)
 
         body = QHBoxLayout()
         left = QVBoxLayout()
@@ -193,7 +272,7 @@ class ReportsDialog(QDialog):
         self.format_checks: dict[str, QCheckBox] = {}
         for fmt in _format_names():
             box = QCheckBox(fmt)
-            box.setChecked(fmt in self._config.formats)
+            box.toggled.connect(self._write_through)
             drow.addWidget(box)
             self.format_checks[fmt] = box
         drow.addStretch(1)
@@ -202,9 +281,9 @@ class ReportsDialog(QDialog):
         docs = QGroupBox("Documents")
         drow2 = QHBoxLayout(docs)
         self.chk_pdf = QCheckBox("PDF report")
-        self.chk_pdf.setChecked(self._config.pdf)
+        self.chk_pdf.toggled.connect(self._write_through)
         self.chk_md = QCheckBox("Markdown report")
-        self.chk_md.setChecked(self._config.markdown)
+        self.chk_md.toggled.connect(self._write_through)
         drow2.addWidget(self.chk_pdf)
         drow2.addWidget(self.chk_md)
         drow2.addSpacing(20)
@@ -213,20 +292,10 @@ class ReportsDialog(QDialog):
         self.per_page_combo.addItems(["1", "2"])
         self.per_page_combo.setToolTip(
             "2 stacks two plots on each portrait page, each at reduced height.")
-        self.per_page_combo.setCurrentText(str(self._config.plots_per_page))
+        self.per_page_combo.currentTextChanged.connect(self._write_through)
         drow2.addWidget(self.per_page_combo)
         drow2.addStretch(1)
         root.addWidget(docs)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        self.btn_generate = QPushButton("Generate now")
-        self.btn_generate.setToolTip(
-            "Save, then render these reports for the currently loaded results.")
-        self.btn_generate.clicked.connect(self._generate_now)
-        buttons.addButton(self.btn_generate, QDialogButtonBox.ActionRole)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
 
     # ── Plot list ─────────────────────────────────────────────────────────────
 
@@ -255,12 +324,14 @@ class ReportsDialog(QDialog):
     def _add_plot(self) -> None:
         self._config.plots.append(PlotSpec("scatter", options={}))
         self._refresh_plot_list(select=len(self._config.plots) - 1)
+        self._write_through()
 
     def _remove_plot(self) -> None:
         row = self.plot_list.currentRow()
         if 0 <= row < len(self._config.plots):
             del self._config.plots[row]
             self._refresh_plot_list(select=max(0, row - 1))
+            self._write_through()
 
     def _on_select(self, _row: int) -> None:
         self._build_detail(self._current())
@@ -393,12 +464,14 @@ class ReportsDialog(QDialog):
         else:
             spec.options[key] = value
         self._sync_label()
+        self._write_through()
 
     def _set_name(self, text: str) -> None:
         spec = self._current()
         if spec is not None:
             spec.name = text.strip()
             self._sync_label()
+            self._write_through()
 
     def _toggle_format(self, fmt: str) -> None:
         spec = self._current()
@@ -409,6 +482,7 @@ class ReportsDialog(QDialog):
             spec.formats.append(fmt)
         elif not checked and fmt in spec.formats:
             spec.formats.remove(fmt)
+        self._write_through()
 
     def _on_type_changed(self, new_type: str) -> None:
         spec = self._current()
@@ -420,6 +494,7 @@ class ReportsDialog(QDialog):
         spec.options = {k: v for k, v in spec.options.items() if k in allowed}
         self._build_detail(spec)
         self._sync_label()
+        self._write_through()
 
     def _sync_label(self) -> None:
         row = self.plot_list.currentRow()
@@ -427,7 +502,7 @@ class ReportsDialog(QDialog):
         if spec is not None and 0 <= row < self.plot_list.count():
             self.plot_list.item(row).setText(self._label(spec))
 
-    # ── Persist ───────────────────────────────────────────────────────────────
+    # ── Collect / generate ────────────────────────────────────────────────────
 
     def _collect(self) -> ReportsConfig:
         self._config.formats = [f for f, b in self.format_checks.items() if b.isChecked()]
@@ -436,19 +511,10 @@ class ReportsDialog(QDialog):
         self._config.plots_per_page = int(self.per_page_combo.currentText())
         return self._config
 
-    def _write(self) -> bool:
-        """Persist through the editor so file, form and raw view stay in step."""
-        block = _ye.config_to_reports(self._collect())
-        return bool(self._editor.set_document_key("reports", block))
-
-    def _save(self) -> None:
-        if self._write():
-            self.accept()
-
     def _generate_now(self) -> None:
-        if not self._write():
+        """Save the datasheet, then render its reports for the loaded results."""
+        if not self._editor._save():
             return
         window = self._editor.window()
         if hasattr(window, "generate_reports"):
-            self.accept()
             window.generate_reports()

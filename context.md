@@ -15,7 +15,7 @@
 |---|---|
 | `settings.py` | Project paths (`IN_DIR`, `OUT_DIR`, `WORK_DIR`, `TB_DIR`, `FAST_TMP`). The four project folders are configurable via `settings.json` (keys `in_dir/out_dir/work_dir/tb_dir`); missing/blank ⇒ default structure. `FAST_TMP` is fixed. |
 | `util.py` | Domain objects: `Stimuli`, `Test`, `Value`. Delegates YAML parsing to `schema.py`. |
-| `schema.py` | `validate_datasheet()` — validates `datasheet.yaml` against typed schema; safe `_parse_range_dsl()` for `range/linspace/logspace` strings. |
+| `schema.py` | `validate_datasheet()` — validates `datasheet.yaml` against typed schema; `expand_parameter()` (the one expansion of a sweep parameter: list, scalar, range DSL, or the `{role, values / from-to-step / from-to-points}` mapping); safe `_parse_range_dsl()` for `range/linspace/logspace` strings. |
 | `expression.py` | `SafeEvaluator` — sandboxed `asteval`-backed evaluator with `numexpr` fast path. Replaces all `eval()` / `df.eval()` call-sites. |
 | `templating.py` | `render_netlist()` — the one Jinja2 configuration for per-sample netlists (simulation workers and the netlist export): `StrictUndefined`, and `keep_trailing_newline` because VACASK needs the deck's final newline. |
 | `run_store.py` | `save_run()` — the one way a finished run is written, for the CLI and the GUI alike: latest CSV, history copy, both sidecars, the archived netlist templates, the datasheet snapshot (`Stimuli.source_bytes`, the bytes it parsed, with their SHA-256 in the sidecar) and the `.latest` waveform pointers. The run's settings and engines arrive as `df.attrs["run_settings"]` / `["engines"]` from `run_sim`. |
@@ -39,7 +39,7 @@ uikit/                      – NO GUI-toolkit imports; unit-testable headlessly
 ├── state.py                – AppState (single source of truth) + Signal pub/sub
 ├── services/
 │   ├── equation_service.py – apply_scalar_equations, apply_transient_equations (via SafeEvaluator)
-│   ├── measurements.py     – measurement_rows / equation_rows / worst_cases / error_rows (PASS/FAIL/ERROR stats; shared by GUI + analyzer + md/pdf exports)
+│   ├── measurements.py     – measurement_rows / equation_rows / worst_cases / error_rows / design_points (PASS/FAIL/ERROR stats; shared by GUI + analyzer + md/pdf exports)
 │   ├── transient_loader.py – resolve_analysis_dir, list_analysis_signals, load_analysis_df,
 │   │                         list_kind_signals, run_pass_map / run_group_map (waveform grouping)
 │   ├── hover_bubble.py     – the tooltip bubble + fmt_value, shared by both hover managers
@@ -47,10 +47,11 @@ uikit/                      – NO GUI-toolkit imports; unit-testable headlessly
 │   ├── curve_hover.py      – waveform-curve hover: nearest-curve hit test, blitted tooltip + highlight
 │   ├── netlist_export.py   – per-sample SPICE netlist rendering (pure)
 │   ├── schematic_preview.py – the Schematic tab's testbench list, hierarchy (cached) and SVG export
-│   ├── yaml_editor_service.py – get_params_dict, get_tests_dict, gui_repr_param, sync_form_to_yaml
+│   ├── yaml_editor_service.py – get_params_dict, get_tests_dict, ParamForm + param_form_from_yaml /
+│   │                         param_form_to_yaml (parameter rows), sync_form_to_yaml
 │   └── plugin_context.py   – PluginContext facade handed to tab plugins (see PLUGINS.md)
 └── widgets/
-    └── yaml_dumper.py      – QuotedString + inline-list YAML representers
+    └── yaml_dumper.py      – QuotedString, FlowDict + inline-list YAML representers
 ```
 
 ### Qt GUI Package (`chipify/gui_qt/`)
@@ -63,9 +64,10 @@ gui_qt/
 ├── controllers/            – simulation_controller, history_controller (Qt signals, no after())
 ├── workers/sim_worker.py   – QThread worker emitting queued progress/chunk/finished signals
 ├── services/               – throttle, canvas_menu (QMenu), figure_export, latex_export,
-│                             schematic_loader (worker thread), worker_pool
+│                             overlay_loader / schematic_loader (worker threads)
 ├── tabs/                   – editor / schematic / measurements / histogram / analytics / plots / equations
-└── widgets/                – settings_dialog, run_annotation_dialog, mpl_canvas, helpers
+└── widgets/                – settings_dialog, run_annotation_dialog, mpl_canvas, helpers,
+                              param_rows + flow_layout (Sweep Parameters tab), reports_panel
 ```
 
 Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected and skipped with a warning (`plugin_loader.warn_unsupported_tab_plugins()`).
@@ -76,8 +78,11 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 |---|---|
 | `test_expression.py` | SafeEvaluator sandbox, helpers, SPICE sanitization, security |
 | `test_util_range_dsl.py` | `_parse_range_dsl` whitelist, `validate_parameters` |
+| `test_parameter_forms.py` | the parameter mapping form: role, inclusive step, points, errors, `design_params` |
+| `test_result_aliases.py` | measurement and signal aliases: schema, capture lines, CSV columns, engine lookups, collisions |
+| `test_design_points.py` | yield per design point: service, PDF page, Markdown table |
 | `test_equation_service.py` | apply_scalar/transient equations, NaN propagation |
-| `test_yaml_editor_service.py` | get_params_dict, get_tests_dict, gui_repr_param |
+| `test_yaml_editor_service.py` | get_params_dict, get_tests_dict, parameter rows ↔ YAML, sync_form_to_yaml |
 | `test_data_loader_history.py` | `data_loader.list_history_runs` |
 | `test_netlist_export.py` | per-sample netlist rendering (pure logic) |
 | `test_plugin_context.py` | `PluginContext` facade, JSON-serialization |
@@ -103,7 +108,7 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 ### Scalar capture: chipify owns the `MY_DATA:` line (`simulator.py`)
 *   ngspice scalar measurements come back on a single `MY_DATA:` **stdout** line. **Do not hand-write `echo MY_DATA:` in a testbench** — `NgspiceSimulator._finalize_netlist` (called by `generate_test_template`) auto-injects it from the datasheet's `value_lst` (`echo MY_DATA:$&<key0> $&<key1> …`, in order) via `_inject_capture`, and strips any stale hand-written one so only chipify's survives.
 *   **Anchors are whole lines** (`ngspice._RE_CONTROL` / `_RE_ENDC` / `_RE_QUIT`): `.control`, `.endc` and `quit`/`exit` count only as their own lines, optionally behind the `* {{ NL }}` prefix testbenches use to hide a command from xschem's own simulation. Matching plain text made a comment mentioning `.control` the anchor.
-*   **The contract:** each scalar key under `tests.<tb>` must name an ngspice vector the testbench defines with `let`/`meas` — `$&<key>` has to resolve. The run side parses the same line positionally back into `value_lst`, so chipify controls both ends and the order can't drift. Waveforms work the same way: declare `transient/dc/ac/noise_signals` and chipify injects the `wrdata`/`setplot` capture (`analyses.py`).
+*   **The contract:** each scalar key under `tests.<tb>` must name an ngspice vector the testbench defines with `let`/`meas` — `$&<key>` has to resolve (the key is `Value.source`; an `alias:` only renames the result, see "Result names" below). The run side parses the same line positionally back into `value_lst`, so chipify controls both ends and the order can't drift. Waveforms work the same way: declare `transient/dc/ac/noise_signals` and chipify injects the `wrdata`/`setplot` capture (`analyses.py`).
 *   Vacask is unaffected — it extracts scalars from the `.raw` file (named `meas` results / `measure:` exprs) or its own `printf "MY_DATA: …"`.
 *   **Imported netlists (`source: netlist` key):** a testbench may set `source: netlist` (default `xschem`) to load an existing deck at `tb/<tb_path><engine.netlist_ext>` (`.spice`/`.sim`, via `safe_tb_file`) instead of netlisting a `.sch` via xschem. The ngspice path runs the imported deck through the same `_finalize_netlist`, so managed capture is identical; vacask reads the `.sim` verbatim and captures from the `.raw` as usual. `--templates-dir` still short-circuits before the engine, so it overrides `source: netlist`.
 
@@ -130,6 +135,8 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 ### YAML Range Parsing (`schema.py`)
 *   **Never** use `str.replace("range(","")` or raw `eval()` to expand YAML range strings.
 *   **The Fix:** `_parse_range_dsl(value)` uses `ast.parse` + an allowlist (`range`, `linspace`, `logspace`) with constant-only arguments. Any other node raises `SchemaError`.
+*   **One expansion per parameter:** `schema.expand_parameter(name, raw) -> (values, role)` handles every form (list, scalar, DSL string, mapping) for the loader and for the editor's value preview, so the preview shows what a run sweeps. The mapping form holds exactly one of `values`, `from/to/step`, `from/to/points` (`scale: lin|log`) plus an optional `role: condition|design`; numbers go through `float()` because PyYAML reads `1e-6` (no dot) as a string. `step` includes `to` (relative tolerance 1e-9), values are rounded to 12 significant digits and stay `int` when from, to and step are whole; `points` with `scale: log` is `np.geomspace` over the bounds as values, not exponents. The count is checked against `MAX_PARAM_VALUES` before any value is built, so a mistyped step fails at once instead of building a huge list on a keystroke.
+*   `stim.params` stays `name -> list` (so `generate_cases`, the Jinja render and every reader are unchanged); the roles live in `Stimuli.design_params`. `Stimuli._load_from_yaml` copies the validated attributes one by one, so a new attribute must be copied there too.
 
 ### Matplotlib Ghosting (`plot_manager.py`)
 *   When drawing plots with colorbars, calling `ax.clear()` leaves ghost colorbars stacking up.
@@ -146,6 +153,13 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 
 ### One results column per name (`schema._check_result_columns`)
 *   Results are stored by name alone (`sample[name]` per run), so `validate_datasheet` rejects a measurement (value or `measure:` entry) declared by two testbenches, a measurement named like an input parameter, and any datasheet name equal to a column chipify writes itself (`data_loader.RESERVED_COLUMNS`, `<tb>__error`, `<tb>_overall_pass`, `<measurement>_pass`). A shared column let one testbench overwrite another's value while the error scope still pointed at the first.
+*   The check runs on chipify's names (aliases included) and also rejects two values of one testbench stored under one name (`gain: {alias: x}` next to `x:`). Two testbenches measuring the same testbench name are fine once one of them has an alias.
+
+### Result names: alias vs testbench name (`util.Value`, `analyses.Analysis`)
+*   A measurement's YAML key is the testbench's name for it; `alias:` is the name chipify gives it. A captured signal is `v(out)` or `{signal: v(in), alias: vin}`. `Value.name` / `Analysis.signals` are chipify's names, `Value.source` / `Analysis.sources` the testbench's (equal without an alias).
+*   **Only the engines read the testbench names:** the ngspice `MY_DATA` echo (`$&<source>`), the `wrdata`/`let` capture lines, the VACASK `.raw` lookups. Everything else uses chipify's names: result columns and verdicts, specs, equations, plots, reports, and the waveform CSV columns (`persist_to_csv` writes `signals`). Never key a result by `source` outside an engine, and never ask a simulator for `name`.
+*   A `measure:` entry is either its own result (a value chipify computes, keyed by its own name, no alias) or, when it is named like a measurement's testbench name, the definition of that measurement (the VACASK `.raw` path, `vacask._vacask_extract_results` step 2). The alias then renames the result as usual, and the entry is neither evaluated again (`simulator._eval_scalar_measures`) nor counted as a column (`_check_result_columns`, the Reports tab's names).
+*   An alias renames a result's column, so runs saved before the alias keep the old column name.
 
 ### Error Handling in DataFrames
 Errors are recorded at **two scopes**, because a datasheet can hold several testbenches and one of them failing must not invalidate the others.
@@ -224,13 +238,25 @@ A declared analysis (`transient/dc/ac_signals`) that produced no waveform CSV is
 *   `has_unsaved_changes()` compares the visible view (form data or raw text) with `_clean_snapshot`, **not** with the file: the form's own round trip changes untouched values (`1.0e-14` comes back as the string `'1e-14'`, a bound written `2.1e9` as a float), which flagged real datasheets as edited right after loading.
 *   **Every path that writes the datasheet or reloads it calls `_mark_clean()`** (load, `_save`, `set_document_key`, `autosave_for_run`), and a Form/Raw switch re-baselines only when the editor was clean before it. A new writer without it makes the prompt fire after a save.
 *   `autosave_for_run` (the save before a GUI run) writes only when `has_unsaved_changes()` is True. Comparing "what Save would write" with the file rewrote untouched datasheets on every Run because of that same round trip, dropping comments and turning `1.0e-14` into a string.
+*   **Every part of the form hands back what it loaded until it is edited.** A parameter row (`param_rows.ParamRow.get()`) returns its loaded YAML value while its fields still show it (`ParamForm` equality), so `range(10)` is not rewritten as a mapping and `1.0e-14` stays a float; untouched signal rows write the entries they came from. A new form field must keep that property.
 
-### Editing `reports:` from the GUI (`gui_qt/widgets/reports_dialog.py`)
-*   Opened by **Reports…** in the Datasheet Editor toolbar, because the block belongs to the datasheet — chipify's paradigm is that a datasheet is fully buildable from the GUI.
-*   Persists through `editor_tab.set_document_key("reports", …)`, the same call the equations panel uses: one writer for top-level datasheet keys, and pending form/raw edits are synced first. An empty config renders as `None`, which removes the key instead of leaving an empty husk.
-*   The per-plot form is **generated from `reports.PLOT_TYPES`** — a new plot type gets a GUI for free and the dialog never becomes a second place that knows the plot vocabulary. `_FIELD_KIND` maps each option *key* (not each type) to a widget kind, so ten entries cover every type.
-*   Dropdown names come from the loaded run when there is one, else from the datasheet parsed through `validate_datasheet` — the block must be configurable before the first simulation.
+### The Datasheet Editor's tabs (`gui_qt/tabs/editor_tab.py`)
+*   Form view = description + `QTabWidget`: **Sweep Parameters**, **Testbenches**, **Equations** (the `EquationsTab` panel, still persisting itself on Apply because Apply also recomputes derived columns), **Reports** (`widgets/reports_panel.ReportsPanel`). Raw YAML replaces all four, so a Raw→Form switch reloads the Equations and Reports tabs as well as the form.
+*   Parameter rows (`widgets/param_rows.py`): role, type (List / Step / Linear / Logarithmic; Expression only for a stored value no type can show), the type's fields and a preview from `schema.expand_parameter`. The conversions are `yaml_editor_service.param_form_from_yaml` / `param_form_to_yaml`; a condition with a List writes a plain list, everything else a `FlowDict` (inline mapping, `yaml_dumper`). `ChipifyDumper` is a `yaml.Dumper`: an unregistered dict subclass would be written with a Python tag.
+*   Captured signals are rows of (analysis, signal, alias), added and removed in place (an empty row is written nowhere, so a rebuild would drop it before it is filled) and grouped back into the `*_signals` lists by `sync_form_to_yaml`.
+*   Width-sensitive fields are sized from their own font after `ensurePolished()`: the theme's stylesheet sets every widget's font size at polish time, and the editor's own metrics at build time can differ.
+
+### Editing `reports:` from the GUI (`gui_qt/widgets/reports_panel.py`)
+*   The Datasheet Editor's **Reports** tab, because the block belongs to the datasheet — chipify's paradigm is that a datasheet is fully buildable from the GUI.
+*   **Edits write through** into `editor.current_yaml_data["reports"]` and are saved by Save Datasheet like the other tabs, so the unsaved-changes prompt and `autosave_for_run` cover them with no code of their own. Only user edits write through (`_write_through`, suppressed while `_loading`): `_commit_displayed` fills the panel's own config, so looking at a plot never marks the datasheet edited. The panel reads `editor.current_yaml_data` afresh each time, because `_sync_to_state` / `set_description` may replace the dict. An empty config renders as `None`, which removes the key instead of leaving an empty husk.
+*   The per-plot form is **generated from `reports.PLOT_TYPES`** — a new plot type gets a GUI for free and the panel never becomes a second place that knows the plot vocabulary. `_FIELD_KIND` maps each option *key* (not each type) to a widget kind, so ten entries cover every type.
+*   Dropdown names (`_Choices`) merge the loaded run and the datasheet as the editor shows it (`editor.current_document()` through `validate_datasheet`), rebuilt when the tab is shown and when results load: the block must be configurable before the first simulation, and a measurement or alias added in the Testbenches tab is offered before the next run.
 *   Values a freshly built combo *displays* are committed into the spec (`_commit_displayed`), because otherwise a field the user can plainly see filled in would be absent from the saved YAML and the schema would reject it on the next load.
+*   *Generate now* saves the datasheet, then calls `MainWindow.generate_reports`, which re-reads the block from the results' own datasheet (`stim.yaml_path`, never the selector's fallback): the loaded stim keeps the block it was parsed with.
+
+### Yield per design point (`measurements.design_points`)
+*   Parameters marked `role: design` choose the design; every combination of their values is a design point, and its yield is taken over the conditions. `design_points(df, stim)` groups the **full** frame by the design-parameter columns (datasheet value order), with runs / passed / yield from `data_loader.result_summary`, status (ERROR > FAIL > PASS) and min Cpk from `measurement_rows` on the group, and flags the best point (highest yield, then highest min Cpk) when there is more than one. It is the one implementation behind the Measurements tab, the PDF page (`pdf_export._add_design_points`) and the Markdown table; without design parameters it returns `[]` and every view is as before.
+*   The Measurements tab's *Design point* selector filters the frame (`design_point_frame`) before every other table; the selection survives refreshes (live chunks) and resets when another datasheet's results load. The overall yield, the CLI summary and `--strict` still pool every run.
 
 ### Waveform views and the spectrum (`plot_manager.WAVEFORM_DRAWERS`, `spectrum.py`)
 *   A **view** is what an overlay draws; the analysis kind is whose CSVs it reads. `transient_loader.KIND_LABELS` maps the GUI labels to views, `VIEW_KINDS` maps each view to its kind, and `plot_manager.WAVEFORM_DRAWERS` is the one view → plotter table for the Plots tab, the dashboard cell and `report_service` (each used to carry its own copy). A report type names its view with `PlotType.view` when it is not its kind.
