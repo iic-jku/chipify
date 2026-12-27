@@ -722,3 +722,42 @@ def test_staged_copy_is_stale(tmp_path) -> None:
     src.write_text("v2 edited", encoding="utf-8")
     os.utime(str(src), (os.path.getmtime(str(dest)) + 5,) * 2)
     assert simulator._staged_copy_is_stale(str(src), str(dest))
+
+
+def test_ngspice_rawfile_is_its_own_file_not_devnull(monkeypatch, tmp_path) -> None:
+    # ngspice deletes the -r path before it writes, so -r /dev/null deleted
+    # /dev/null when chipify ran as root, as in a CI container.
+    from chipify import settings
+    from chipify.engines import ngspice as ng_mod
+
+    monkeypatch.setattr(settings, "FAST_TMP", str(tmp_path))
+    monkeypatch.setattr(ng_mod, "console_ngspice", lambda: "ngspice")
+    calls = []
+
+    class _FakeProcess:
+        returncode = 0
+
+        def __init__(self, args, **_kwargs) -> None:
+            calls.append(args)
+            raw = args[args.index("-r") + 1]
+            open(raw, "w").close()
+            _kwargs["stdout"].write("MY_DATA:1.0\n")
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(ng_mod.subprocess, "Popen", _FakeProcess)
+
+    line, err = ng_mod.NgspiceSimulator().run("* deck\n.end\n")
+
+    assert (line, err) == ("MY_DATA:1.0", None)
+    raw = calls[0][calls[0].index("-r") + 1]
+    assert raw != os.devnull
+    assert os.path.dirname(raw) == str(tmp_path)
+    assert not os.path.exists(raw)

@@ -64,6 +64,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   engines are in V/√Hz. The Datasheet Editor has a *Noise* row per testbench.
 
 ### Fixed
+- A simulation run as root, as in a CI container, deleted `/dev/null`
+  (GitHub issue #4): ngspice ran with `-r /dev/null` and deletes the `-r`
+  path before it writes, so every later `> /dev/null` wrote into a regular
+  file. The rawfile is now `sim_<pid>.raw` in `FAST_TMP`, next to the deck
+  and the log, and the run removes it.
 - The Multi-plot dashboard's *Signal* selector listed the transient signals
   in every waveform view, so a DC sweep or Bode cell could only draw "All
   Signals". It now lists the selected view's signals, as the Plots tab does.

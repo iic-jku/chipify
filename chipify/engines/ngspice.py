@@ -143,6 +143,7 @@ class NgspiceSimulator(BaseSimulator):
         fast_tmp = Path(settings.FAST_TMP)
         temp_spice_file = fast_tmp / f"sim_{pid}.spice"
         temp_log_file = fast_tmp / f"sim_{pid}.log"
+        temp_raw_file = fast_tmp / f"sim_{pid}.raw"
 
         with open(temp_spice_file, "w") as f:
             f.write(netlist)
@@ -152,8 +153,10 @@ class NgspiceSimulator(BaseSimulator):
             with open(temp_log_file, "w") as log_file:
                 # A simulation has to run even where only the GUI build of
                 # ngspice is installed; the console build is preferred.
+                # The rawfile is a file of its own: ngspice deletes the -r path
+                # before it writes, so -r /dev/null deleted /dev/null as root.
                 process = subprocess.Popen(
-                    [console_ngspice() or "ngspice", "-b", "-r", os.devnull,
+                    [console_ngspice() or "ngspice", "-b", "-r", str(temp_raw_file),
                      str(temp_spice_file)],
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
@@ -204,6 +207,7 @@ class NgspiceSimulator(BaseSimulator):
                     process.wait(timeout=5)
                 except Exception:
                     pass
+            temp_raw_file.unlink(missing_ok=True)
 
     def run_log_tail(self, n_lines: int = 25) -> str:
         """Tail of this worker's ngspice run log (best-effort, '' on failure).
