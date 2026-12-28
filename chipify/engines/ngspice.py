@@ -202,8 +202,10 @@ class NgspiceSimulator(BaseSimulator):
             with open(temp_log_file, "w") as log_file:
                 # A simulation has to run even where only the GUI build of
                 # ngspice is installed; the console build is preferred.
-                # The rawfile is a file of its own: ngspice deletes the -r path
-                # before it writes, so -r /dev/null deleted /dev/null as root.
+                # The rawfile is a file of its own: after a deck that does not
+                # `quit`, ngspice deletes the -r path if nothing was written to
+                # it, which always looks true for /dev/null. As root that
+                # deleted /dev/null.
                 process = subprocess.Popen(
                     [console_ngspice() or "ngspice", "-b", "-r", str(temp_raw_file),
                      str(temp_spice_file)],
@@ -256,7 +258,10 @@ class NgspiceSimulator(BaseSimulator):
                     process.wait(timeout=5)
                 except Exception:
                     pass
-            temp_raw_file.unlink(missing_ok=True)
+            try:
+                temp_raw_file.unlink(missing_ok=True)
+            except OSError:
+                pass  # Windows: still open elsewhere; the result stands
 
     def run_log_tail(self, n_lines: int = 25) -> str:
         """Tail of this worker's ngspice run log (best-effort, '' on failure).
