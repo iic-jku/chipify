@@ -146,7 +146,7 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 
 ### Captured signals and the deck's `save` (`complete_deck`)
 *   One `save` in a deck drops every other vector, and `wrdata` writes nothing when one of its vectors is missing. The engine's `complete_deck` therefore adds a `save` for captured nets the deck does not save. A deck without any `save`, or with `save all`, stays byte-identical: a first `save` would drop everything else, and VACASK's `save all` only counts while it stands alone.
-*   It runs on the **rendered** deck (the worker and the netlist export), never on the template: testbenches keep a second control block inside `{% if False %}`, whose `save` would count.
+*   It runs on the **rendered** deck (the worker and the netlist export), never on the template: testbenches keep a second control block inside a Jinja `if False` block, whose `save` would count.
 *   It adds only nets the deck's own capture lines name, so the export of an older run stays the deck that ran.
 *   ngspice takes `<` for a redirection and stops at `v(d[3])`: `analyses.ngspice_vector` quotes such names in every command. VACASK separates levels with a colon and is case-sensitive, which is why a captured net keeps the schematic's case.
 

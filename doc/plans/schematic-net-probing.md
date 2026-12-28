@@ -76,7 +76,7 @@ This part also helps signals typed into the editor.
 - New engine method `complete_deck(deck, signals)`, which by default returns the deck unchanged. It is
   called on the **rendered** deck, in the worker (`simulator.py:374`, before `--case` keeps its
   copy) and in the netlist export (`netlist_export.py:132`). `_finalize_netlist` is the wrong place,
-  because it sees the template: testbenches keep a second control block inside `{% if False %}`. Its
+  because it sees the template: testbenches keep a second control block inside a Jinja `if False` block. Its
   `save` would count, and the added line would then be the only one in the deck.
 - Only nets which the deck's own capture lines name are added. The export of an older run therefore
   stays the deck that ran.
@@ -199,7 +199,7 @@ flag.
 ## Tests
 
 - **Deck:** no `save`, `save all`, specific saves, only `.save i(v1)`, a net that is already saved,
-  and a `save` inside `{% if False %}`; the same for VACASK, including `save all`; quoted bus bits
+  and a `save` inside a Jinja `if False` block; the same for VACASK, including `save all`; quoted bus bits
   in `save`, `wrdata` and `mag()`; the export of a run older than the added net; the `.raw` lookup
   of `v(in)`, `v(x1.tail)` and `v(OUT[1])`.
 - **xschem:** the commands and the parsing of their output, wire 0, buses, array instances, open
