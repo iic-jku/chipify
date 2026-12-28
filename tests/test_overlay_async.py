@@ -222,7 +222,7 @@ def test_plots_tab_draws_more_than_500_runs(window, tmp_path):
     pt.mode_combo.setCurrentText("First N")
     pt.n_edit.setText("510")
     pt.signal_list.clearSelection()
-    pt.signal_list.item(0).setSelected(True)
+    pt.signal_list.topLevelItem(0).setSelected(True)
     pt._redraw()
     assert pt.wait_idle(60000)
     assert len(pt._hover_state.line_map) == 510

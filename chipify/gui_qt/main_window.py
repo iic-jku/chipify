@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from chipify import __version__, app_config, settings
 from chipify import data_loader as _dl
+from chipify.buses import BusSettings
 from chipify.uikit.services import equation_service as _eq_svc
 from chipify.uikit.state import AppState
 from chipify.gui_qt import theme
@@ -122,7 +123,8 @@ class MainWindow(QMainWindow):
         self.measurements_tab = MeasurementsTab(self.app_state)
         self.histogram_tab = HistogramTab(self.app_state, self.plot_theme)
         self.analytics_tab = AnalyticsTab(self.app_state, self.plot_theme)
-        self.plots_tab = PlotsTab(self.app_state, self.plot_theme)
+        self.plots_tab = PlotsTab(self.app_state, self.plot_theme,
+                                  set_bus=self.set_bus)
         # The testbenches as xschem draws them: part of the datasheet, not of
         # the results, hence next to the editor. It runs xschem only when shown.
         self.schematic_tab = SchematicTab(self)
@@ -624,6 +626,36 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001 — keep the old stim on parse errors
                 log.warning("reapply_equations: could not re-parse datasheet: %s", exc)
         self.show_results(df, stim, switch_tab=False)
+
+    def set_bus(self, key: str, own: BusSettings) -> bool:
+        """Store how the bus *key* is shown in the datasheet of the loaded run.
+
+        Saved at once, like an equation: the plots and reports read the file.
+        False, with a message, when that file is not the one in the editor.
+        """
+        title = "Bus display"
+        if self.app_state.simulation_active:
+            QMessageBox.information(
+                self, title, "Wait for the simulation to finish: the setting is "
+                "stored in the datasheet it is running.")
+            return False
+        ours = self.editor_tab.current_yaml_path
+        path = self._results_yaml_path()
+        if not (ours and path) or Path(ours).resolve() != Path(path).resolve():
+            QMessageBox.information(
+                self, title, "The setting is stored in the datasheet of the loaded "
+                f"run ({Path(path).name if path else 'unknown'}), which is not the "
+                "one open in the Datasheet Editor. Select it there first.")
+            return False
+        raw = self.editor_tab.current_document().get("buses")
+        entries = dict(raw) if isinstance(raw, dict) else {}
+        entries.pop(key, None)
+        if own.as_yaml():
+            entries[key] = own.as_yaml()
+        if not self.editor_tab.set_document_key("buses", entries or None):
+            return False
+        self.reapply_equations()
+        return True
 
     def show_error(self, message: str) -> None:
         """Surface a simulation error on the measurements tab."""

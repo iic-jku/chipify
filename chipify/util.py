@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import yaml
+
+if TYPE_CHECKING:
+    from chipify.buses import BusSettings
 
 
 class Stimuli:
@@ -43,6 +46,9 @@ class Stimuli:
         # ``transient_equations:`` blocks, as [{"name", "expr"}] dicts.
         self.equations: list[dict[str, str]] = []
         self.transient_equations: list[dict[str, str]] = []
+        # How stacked plots show a bus or a signal (top-level ``buses:``), by
+        # the bus's name without its numbers.
+        self.buses: dict[str, "BusSettings"] = {}
         # Datasheet's top-level ``reports:`` block — which figures and reports
         # a run should produce. Empty unless the datasheet declares one.
         from chipify.reports import ReportsConfig  # local: avoid a cycle
@@ -75,6 +81,7 @@ class Stimuli:
         self.description = getattr(validated, "description", "")
         self.equations = getattr(validated, "equations", [])
         self.transient_equations = getattr(validated, "transient_equations", [])
+        self.buses = getattr(validated, "buses", {})
         self.reports = getattr(validated, "reports", self.reports)
 
     def addTest(self, test: "Test") -> None:

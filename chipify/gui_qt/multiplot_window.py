@@ -51,7 +51,7 @@ from chipify.gui_qt.services import canvas_menu
 from chipify.gui_qt.services.overlay_loader import OverlayRequest
 from chipify.gui_qt.services.overlay_plot import OverlayPlot
 from chipify.gui_qt.services.throttle import Throttle
-from chipify.gui_qt.widgets.helpers import compact_combo, deferred
+from chipify.gui_qt.widgets.helpers import compact_combo, deferred, layout_combo
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
 from chipify.plot_manager import (PlotManager, mode_supports_group,
                                   param_plugin_modes, xy_axis_options)
@@ -182,6 +182,8 @@ class PlotCell(QFrame):
         self.window_combo = QComboBox()
         for key in _spectrum.WINDOWS:
             self.window_combo.addItem(_spectrum.WINDOW_LABELS[key], key)
+        # In the place of the spectrum's window: a view has one or the other.
+        self.layout_combo = layout_combo()
         for combo, tip in (
             (self.param_combo, "Parameter"), (self.group_combo, "Group by"),
             (self.dist_combo, "Fit curve"), (self.compare_combo, "Compare run"),
@@ -203,6 +205,7 @@ class PlotCell(QFrame):
         row_bottom = [
             self.compare_combo, self.bins_combo, self.zoom_check,
             self.tran_mode_combo, self.tran_n_edit, self.window_combo,
+            self.layout_combo,
             self.all_check,
         ]
         self._ctl_widgets = row_top + row_bottom
@@ -256,8 +259,9 @@ class PlotCell(QFrame):
             vis[self.tran_signal_combo] = vis[self.tran_mode_combo] = True
             vis[self.tran_n_edit] = True
             vis[self.group_combo] = True
-            vis[self.window_combo] = (
-                _tl.view_for_label(self.kind_combo.currentText()) == "spectrum")
+            view = _tl.view_for_label(self.kind_combo.currentText())
+            vis[self.window_combo] = view == "spectrum"
+            vis[self.layout_combo] = view in _tl.STACKED_VIEWS
         elif mode in param_plugin_modes():
             vis[self.target_combo] = vis[self.all_check] = True
             vis[self.group_combo] = mode_supports_group(mode)
@@ -314,7 +318,10 @@ class PlotCell(QFrame):
         # adds its equation results). This list was always the transient one,
         # so a DC sweep, Bode or noise cell could only draw "All Signals".
         kind = _tl.kind_for_label(self.kind_combo.currentText())
-        signals = ["All Signals"] + _tl.list_kind_signals(stim, kind)
+        # A bus is offered before its bits.
+        signals = ["All Signals"]
+        for name, bus in _tl.signal_choices(stim, kind):
+            signals += [name, *reversed(bus.bits if bus else ())]
 
         self._set(self.param_combo, params)
         self._set(self.group_combo, ["None"] + sweep_params)
@@ -400,9 +407,10 @@ class PlotCell(QFrame):
         label = self.kind_combo.currentText()
         kind = _tl.kind_for_label(label)
 
+        view = _tl.view_for_label(label)
         sig = self.tran_signal_combo.currentText().strip()
-        signals = ([sig] if sig not in ("", "All Signals")
-                   else _tl.list_kind_signals(stim, kind))
+        names = ([sig] if sig not in ("", "All Signals")
+                 else [name for name, _bus in _tl.signal_choices(stim, kind)])
 
         df = self._state.active_df
         try:
@@ -414,9 +422,12 @@ class PlotCell(QFrame):
         adir = (_tl.resolve_analysis_dir(df, settings.OUT_DIR, kind)
                 if df is not None else "")
         equations = _eq_svc.transient_equations(stim) if kind == "transient" else []
-        return OverlayRequest.build(_tl.view_for_label(label), adir, run_ids,
-                                    signals, equations,
-                                    self.window_combo.currentData() or "")
+        chosen = _tl.waveform_selection(
+            stim, df, kind, names, run_ids,
+            view in _tl.STACKED_VIEWS and self.layout_combo.currentData() == "stacked")
+        return OverlayRequest.build(view, adir, run_ids, equations=equations,
+                                    window=self.window_combo.currentData() or "",
+                                    **chosen)
 
     def _current_group(self) -> str:
         text = self.group_combo.currentText()
@@ -529,6 +540,7 @@ class PlotCell(QFrame):
             "tran_run_mode": self.tran_mode_combo.currentText(),
             "tran_n": self.tran_n_edit.text(),
             "window": self.window_combo.currentData() or "",
+            "layout": self.layout_combo.currentData(),
         }
 
     def apply_config(self, cfg: dict) -> None:
@@ -544,6 +556,9 @@ class PlotCell(QFrame):
         i = self.window_combo.findData(cfg.get("window") or _spectrum.DEFAULT_WINDOW)
         if i >= 0:
             self.window_combo.setCurrentIndex(i)
+        i = self.layout_combo.findData(cfg.get("layout"))
+        if i >= 0:
+            self.layout_combo.setCurrentIndex(i)
         # Param/x/y/target selections are restored after options repopulate
         # (redraw calls restore_pending once the lists exist).
         self._pending_cfg = cfg

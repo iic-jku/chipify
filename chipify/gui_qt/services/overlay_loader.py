@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, QRunnable, Signal
 
 from chipify import overlay_data
+from chipify.buses import SignalGroup
 from chipify.gui_qt.services.worker_pool import SingleThreadPool
 
 log = logging.getLogger("chipify.gui_qt.services.overlay_loader")
@@ -55,14 +56,20 @@ class OverlayRequest:
     window: str = ""
     #: Only this testbench's files; empty for every testbench's.
     testbench: str = ""
+    #: The lanes of a stacked plot; empty for an overlay.
+    groups: tuple[SignalGroup, ...] = ()
+    #: Why the selection cannot be drawn, shown instead of it.
+    error: str = ""
 
     @classmethod
     def build(cls, view: str, adir: str, run_ids, signals, equations=None,
-              window: str = "", testbench: str = "") -> "OverlayRequest":
+              window: str = "", testbench: str = "", groups=(),
+              error: str = "") -> "OverlayRequest":
         eqs = tuple((str(e.get("name", "")), str(e.get("expr", "")))
                     for e in (equations or []))
         return cls(view, str(adir or ""), tuple(run_ids or ()),
-                   tuple(signals or ()), eqs, window if view == "spectrum" else "", testbench)
+                   tuple(signals or ()), eqs, window if view == "spectrum" else "", testbench,
+                   tuple(groups), error)
 
     @property
     def equation_dicts(self) -> list[dict[str, str]]:
@@ -71,7 +78,14 @@ class OverlayRequest:
     @property
     def loadable(self) -> bool:
         """False when there is nothing to read (the overlay's empty state)."""
-        return bool(self.adir and self.run_ids and self.signals)
+        return bool(self.adir and self.run_ids and self.signals and not self.error)
+
+    def load(self, **kw) -> overlay_data.OverlayData:
+        """Read it, here and now. *kw*: ``cancel`` and ``progress``."""
+        return overlay_data.load_overlay(
+            self.view, self.adir, list(self.run_ids), list(self.signals),
+            equations=self.equation_dicts, window=self.window,
+            testbench=self.testbench, groups=self.groups, **kw)
 
 
 class _Emitter(QObject):
@@ -104,11 +118,7 @@ class _LoadTask(QRunnable):
                                                   signals=list(req.signals),
                                                   cancelled=True)
             else:
-                result = overlay_data.load_overlay(
-                    req.view, req.adir, list(req.run_ids), list(req.signals),
-                    equations=req.equation_dicts, window=req.window,
-                    testbench=req.testbench,
-                    cancel=self._cancel.is_set, progress=self._progress)
+                result = req.load(cancel=self._cancel.is_set, progress=self._progress)
         except Exception as exc:  # noqa: BLE001 — reported to the surface
             log.debug("Overlay load failed.", exc_info=True)
             result = exc

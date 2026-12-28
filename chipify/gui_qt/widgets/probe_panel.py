@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from chipify import buses as _buses
 from chipify import data_loader as _dl
 from chipify import settings
 from chipify.gui_qt.services.overlay_loader import OverlayRequest
 from chipify.gui_qt.services.overlay_plot import OverlayPlot
 from chipify.gui_qt.services.schematic_loader import SchematicLoader
-from chipify.gui_qt.widgets.helpers import compact_combo, deferred, elide_horizontally
+from chipify.gui_qt.widgets.helpers import (compact_combo, deferred,
+                                          elide_horizontally, layout_combo)
 from chipify.gui_qt.widgets.mpl_canvas import MplCanvas
 from chipify.overlay_data import csv_suffix
 from chipify.uikit.services import net_probe
@@ -95,6 +97,8 @@ class ProbePanel(QWidget):
         controls.addWidget(self.n_edit)
         controls.addWidget(QLabel("Group by:"))
         controls.addWidget(self.group_combo)
+        self.layout_combo = layout_combo()
+        controls.addWidget(self.layout_combo)
         self.status_label = QLabel("")
         self.status_label.setObjectName("Muted")
         elide_horizontally(self.status_label)
@@ -120,6 +124,7 @@ class ProbePanel(QWidget):
         self.kind_combo.currentIndexChanged.connect(deferred(self.redraw))
         self.mode_combo.currentIndexChanged.connect(deferred(self._on_mode))
         self.group_combo.currentIndexChanged.connect(deferred(self.redraw))
+        self.layout_combo.currentIndexChanged.connect(deferred(self.redraw))
         self.n_edit.editingFinished.connect(self.redraw)
         self._on_mode_visibility()
 
@@ -148,6 +153,12 @@ class ProbePanel(QWidget):
         return out
 
     # ── Showing ───────────────────────────────────────────────────────────────
+
+    def stack(self) -> None:
+        """Choose the stacked layout for the next :meth:`show_nets`."""
+        self.layout_combo.blockSignals(True)
+        self.layout_combo.setCurrentIndex(self.layout_combo.findData("stacked"))
+        self.layout_combo.blockSignals(False)
 
     def show_nets(self, testbench: str, nets: list[tuple[str, dict[str, str]]],
                   schematics: list[Path]) -> None:
@@ -209,8 +220,18 @@ class ProbePanel(QWidget):
         n = self.n_edit.text().strip()
         run_ids = _tl.select_run_ids(self._state.active_df, self.mode_combo.currentText(),
                                      n=int(n) if n.isdigit() else 10, custom=n)
-        return OverlayRequest.build(kind, self._dir(kind), run_ids, signals,
-                                    testbench=self._testbench), missing
+        adir = self._dir(kind)
+        stackable = kind in _tl.STACKED_VIEWS
+        self.layout_combo.setVisible(stackable)
+        stacked = stackable and self.layout_combo.currentData() == "stacked"
+        # The buses of the run's files: the datasheet may have changed since.
+        columns = list(self._columns.get((adir, self._testbench, kind), ()))
+        chosen = _tl.waveform_selection(
+            self._state.current_stim, self._state.active_df, kind,
+            _buses.collapse(signals, columns) if stacked else signals,
+            run_ids, stacked, columns)
+        return OverlayRequest.build(kind, adir, run_ids, testbench=self._testbench,
+                                    **chosen), missing
 
     def redraw(self, *_a) -> None:
         self.canvas.set_background(self._plot_theme()["bg"])

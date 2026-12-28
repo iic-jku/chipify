@@ -513,10 +513,45 @@ def test_a_bus_asks_which_bit(probe) -> None:
     _click(probe, 20000)
     assert probe.selected_nets() == []
     actions = probe.bus_menu.actions()
-    assert [a.text() for a in actions] == ["D[1]", "D[0]"]
-    actions[1].trigger()
+    assert [a.text() for a in actions] == ["All 2 bits", "", "D[1]", "D[0]"]
+    actions[3].trigger()
     probe.bus_menu.close()
     assert probe.selected_nets() == ["D[0]"] and _marked(probe, "selected") == 1
+
+
+def test_a_whole_bus_is_captured_and_plotted_as_one(probe, window, tmp_path) -> None:
+    builds = []
+    build = window.editor_tab._build_form
+    window.editor_tab._build_form = lambda: (builds.append(1), build())
+    _click(probe, 20000)
+    probe.bus_menu.actions()[0].trigger()
+    probe.bus_menu.close()
+    assert probe.selected_nets() == ["D[1]", "D[0]"]
+    assert probe.net_label.text() == "D[1:0]: not captured"
+    assert probe.btn_capture.text() == "Capture D[1:0]"
+    window.editor_tab.set_signals("tb_a", "transient", ["D[0]"], True)
+    probe._update_net_line()
+    assert probe.net_label.text() == "D[1:0]: 1 of 2 bits captured"
+    builds.clear()
+    probe.btn_capture.click()
+    tb = window.editor_tab.current_document()["tests"]["tb_a"]
+    assert tb["transient_signals"] == ["v(D[0])", "v(D[1])"] and len(builds) == 1
+
+    _load_run(window, tmp_path, "time,v(D[1]),v(D[0])", "a")
+    probe._show_waveforms()
+    panel = probe.panel
+    assert panel.isVisible() and panel.layout_combo.currentData() == "stacked"
+    assert [g.name for g in panel._request()[0].groups] == ["D[1:0]"]
+    assert panel.plot.wait_idle()
+    # The user's choice stays when the nets are plotted again.
+    panel.layout_combo.setCurrentIndex(0)
+    probe._show_waveforms()
+    assert panel._request()[0].groups == () and panel.plot.wait_idle()
+
+    probe.btn_capture.click()                               # stop capturing
+    assert "transient_signals" not in window.editor_tab.current_document()["tests"]["tb_a"]
+    _click(probe, 4000)
+    assert probe.btn_capture.text() == "Capture v(outp)"
 
 
 def test_a_selection_is_kept_on_another_sheet(probe) -> None:
@@ -574,7 +609,7 @@ def test_capture_leaves_invalid_yaml_alone(probe, window, monkeypatch) -> None:
     editor.mode_combo.setCurrentText("Raw YAML")
     assert wait_until(lambda: editor.stack.currentIndex() == 1)
     editor.raw_editor.setPlainText("tests: [")
-    assert not editor.set_signal("tb_a", "transient", "outp", True)
+    assert not editor.set_signals("tb_a", "transient", ["outp"], True)
     assert editor.raw_editor.toPlainText() == "tests: [" and said
 
 
@@ -591,7 +626,7 @@ def test_several_analyses_offer_a_menu_and_none_no_button(probe, window) -> None
     assert window.editor_tab.current_document()["tests"]["tb_a"]["ac_signals"] == ["v(outp)"]
     assert probe.net_label.text().startswith("v(outp): captured (AC)")
 
-    probe._set_captured("outp", "ac", False)
+    probe._set_captured(("outp",), "ac", False)
     probe.analyses = ()
     probe.btn_refresh.click()
     _nets_ready(probe)
@@ -600,7 +635,7 @@ def test_several_analyses_offer_a_menu_and_none_no_button(probe, window) -> None
 
 
 def test_a_captured_net_the_netlist_lost_can_be_removed(probe, window) -> None:
-    window.editor_tab.set_signal("tb_a", "transient", "ghost", True)
+    window.editor_tab.set_signals("tb_a", "transient", ["ghost"], True)
     _click(probe, 16000)
     assert "nothing simulated connects" in probe.net_label.text()
     assert probe.btn_capture.text() == "Stop capturing v(ghost)"
@@ -709,3 +744,16 @@ def test_another_testbench_clears_the_selection(probe, window, tmp_path) -> None
     probe.bench_combo.setCurrentIndex(1)
     assert probe.selected_nets() == [] and probe.panel.isHidden()
     assert probe.net_label.text() == ""
+
+
+def test_pointing_does_not_work_out_the_selected_bus_again(probe, monkeypatch) -> None:
+    _click(probe, 20000)
+    probe.bus_menu.actions()[0].trigger()
+    probe.bus_menu.close()
+    asked: list[str] = []
+    state = probe._net_state
+    monkeypatch.setattr(probe, "_net_state",
+                        lambda net, doc=None: (asked.append(net), state(net, doc))[1])
+    _hover(probe, 8000)
+    assert probe.net_label.text().startswith("v(x1.tail)") and asked == ["x1.tail"]
+    assert probe.btn_capture.text() == "Capture D[1:0]"

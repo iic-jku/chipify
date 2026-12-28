@@ -86,6 +86,8 @@ def default_plot_name(spec: PlotSpec) -> str:
     else:
         signals = opts.get("signals") or []
         parts += [_slug(s) for s in signals[:3]]
+        if opts.get("layout") == "stacked":
+            parts.append("stacked")
     if opts.get("group"):
         parts += ["by", _slug(opts["group"])]
     return "_".join(p for p in parts if p)
@@ -137,10 +139,18 @@ def _render_waveform(spec: PlotSpec, df, stim, out_root, theme, figsize=None):
     extra = {"window": str(opts.get("window") or "")} if view == "spectrum" else {}
 
     # Loaded once: the figure and the TeX file draw the same curves.
-    from chipify import overlay_data
+    from chipify import buses, overlay_data
+    stacked = opts.get("layout") == "stacked"
+    if stacked:
+        signals = buses.collapse(signals, _tl.list_kind_signals(stim, kind))
+    chosen = _tl.waveform_selection(stim, df, kind, signals, run_ids, stacked)
+    if chosen["error"]:
+        raise ValueError(chosen["error"])
+    signals = chosen["signals"]
     data = overlay_data.load_overlay(view, adir, run_ids, signals,
                                      equations=equations,
-                                     window=extra.get("window", ""))
+                                     window=extra.get("window", ""),
+                                     groups=chosen["groups"])
     pass_map = _tl.run_pass_map(df)
     group_map = _tl.run_group_map(df, group_col)
 

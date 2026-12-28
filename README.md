@@ -48,6 +48,7 @@ a plugin system for custom plots, reports, and expressions.
 - **Safe custom expressions** — derive new metrics with a sandboxed evaluator (no arbitrary code execution).
 - **Reports** — export to PDF, Markdown, and LaTeX; PNG/SVG plot exporters.
 - **Pluggable** — add your own plots, reports, expressions, and exporters (see [PLUGINS.md](PLUGINS.md)).
+- **Buses in waveform plots** — stacked lanes over a shared time axis, digital buses as hex, decimal or binary values.
 - **Multi Plot Dashboard** - arrange a selection of plots on a second window.
 - **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic. Click a net to capture it, and to plot it once a run has recorded it.
 
@@ -267,6 +268,32 @@ tests:
   tb_amp:
     gain: {min: 40, alias: gain_ol}                       # column, specs, plots: gain_ol
     transient_signals: [v(out), {signal: v(in), alias: vin}]
+```
+
+### Buses in waveform plots
+
+Captured signals whose names differ only in consecutive numbers, such as
+`v(out3)` to `v(out0)`, are shown as one bus, `out[3:0]`. Choose *Layout:
+Stacked* in the Plots tab to get one lane per signal and the bus as a row of
+values. Chipify picks the format and the threshold (half of the highest level)
+from the waveforms; a right-click on the bus in the signal list changes them
+and writes an optional block to the datasheet:
+
+```yaml
+buses:
+  out:  {format: unsigned, threshold: VDD/2}   # volts or an expression of the parameters
+  x1.b: {format: analog}                       # all bits as waveforms in one lane
+  d:    {format: binary, reverse: true}        # d0 is the most significant bit
+```
+
+The formats are `auto`, `hex`, `unsigned`, `signed`, `binary`, `analog`,
+`bits` (one lane per bit) and `logic` (one digital row per bit). A single
+signal takes `analog` or `logic`. A report plot is stacked with `layout`:
+
+```yaml
+reports:
+  plots:
+    - {type: transient, signals: [v(in), 'out[3:0]'], layout: stacked}
 ```
 
 ### Importing SPICE netlists (skip schematic entry)

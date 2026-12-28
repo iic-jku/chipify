@@ -446,6 +446,22 @@ def _validate_equations(data: dict[str, Any], key: str) -> list[dict[str, str]]:
     return out
 
 
+def _validate_buses(data: dict[str, Any]) -> "Any":
+    """The top-level ``buses:`` block as ``{name: BusSettings}``."""
+    from chipify.buses import parse_settings
+    raw = data.get("buses")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SchemaError(f"buses: expected a mapping of bus names to settings, "
+                          f"got {type(raw).__name__}.")
+    try:
+        return {str(name): parse_settings(entry, f"buses.{name}")
+                for name, entry in raw.items()}
+    except ValueError as exc:
+        raise SchemaError(str(exc)) from None
+
+
 def _validate_reports(data: dict[str, Any]) -> "Any":
     """Validate the top-level ``reports:`` block into a ``ReportsConfig``.
 
@@ -556,6 +572,12 @@ def _validate_reports(data: dict[str, Any]) -> "Any":
             except ValueError as exc:
                 raise SchemaError(f"{path}.window: {exc}") from None
 
+        if "layout" in entry:
+            from chipify.buses import LAYOUTS
+            if entry["layout"] not in LAYOUTS:
+                raise SchemaError(f"{path}.layout: unknown layout {entry['layout']!r}. "
+                                  f"Available: {', '.join(LAYOUTS)}.")
+
         formats = _formats(entry.get("formats"), f"{path}.formats")
         if LATEX_FORMAT in formats and not spec_type.supports_latex:
             # Not fatal: report_service warns and still writes the other
@@ -615,6 +637,9 @@ def validate_datasheet(data: dict[str, Any]) -> "Any":  # returns util.Stimuli
     # ── Custom equations (scalar + waveform) ──────────────────────────────────
     stim.equations = _validate_equations(data, "equations")
     stim.transient_equations = _validate_equations(data, "transient_equations")
+
+    # ── Buses in the waveform plots ───────────────────────────────────────────
+    stim.buses = _validate_buses(data)
 
     # ── Auto-generated plots / reports ────────────────────────────────────────
     stim.reports = _validate_reports(data)

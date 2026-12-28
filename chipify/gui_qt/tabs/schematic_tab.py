@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from chipify import app_config, settings
+from chipify.buses import find_buses
 from chipify.engines.xschem import Area, NetShape, SchematicNode
 from chipify.gui_qt import theme
 from chipify.gui_qt.services.schematic_loader import SchematicLoader
@@ -319,6 +320,8 @@ class SchematicTab(QWidget):
         self._hier: svc.Hierarchy | None = None
         #: The selected nets, the last one clicked at the end.
         self._selected: list[str] = []
+        #: The bits of the bus picked last as a whole, else empty.
+        self._bus: tuple[str, ...] = ()
         self._svg_loader = SchematicLoader(self)
         self._svg_loader.loaded.connect(self._on_svg_loaded)
         self._svg_loader.failed.connect(self._on_svg_failed)
@@ -708,6 +711,13 @@ class SchematicTab(QWidget):
             return
         menu = QMenu(self)                      # a bus: which bit?
         menu.setAttribute(Qt.WA_DeleteOnClose)
+        known = self._hier.nets if self._hier is not None else None
+        bits = tuple(n for n in dict.fromkeys(shape.nets) if not net_probe.is_ground(n)
+                     and (known is None or known.has(n)))
+        if len(bits) > 1:
+            menu.addAction(f"All {len(bits)} bits").triggered.connect(
+                lambda _checked=False: self.select_bus(bits, add))
+            menu.addSeparator()
         for net in shape.nets:
             menu.addAction(net).triggered.connect(
                 lambda _checked=False, n=net: self.select_net(n, add))
@@ -719,6 +729,7 @@ class SchematicTab(QWidget):
 
     def select_net(self, net: str, add: bool = False) -> None:
         """Select *net*; *add* keeps the others and takes a selected one out."""
+        self._bus = ()
         # One net can be written with two cases on two sheets.
         others = [n for n in self._selected if n.lower() != net.lower()]
         if not add:
@@ -727,26 +738,42 @@ class SchematicTab(QWidget):
             self._selected = others
         else:
             self._selected = [*others, net]
+        self._on_selected()
+
+    def select_bus(self, bits: tuple[str, ...], add: bool = False) -> None:
+        """Select every net of a bus, to capture and plot them as one."""
+        taken = {n.lower() for n in bits}
+        others = [n for n in self._selected if n.lower() not in taken] if add else []
+        self._bus = bits
+        self._selected = [*others, *bits]
+        self.panel.stack()
+        self._on_selected()
+
+    def _on_selected(self) -> None:
         self.view.select_nets(tuple(self._selected))
         self._show_waveforms()
         self._update_net_line()
 
     def clear_selection(self) -> None:
         self._selected = []
+        self._bus = ()
         self.view.select_nets(())
         self.panel.plot.cancel()
         self.panel.hide()
         self._update_net_line()
 
-    def _net_state(self, net: str) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    def _net_state(self, net: str, doc: dict | None = None,
+                   ) -> tuple[str, tuple[str, ...], dict[str, str]]:
         """``(what can be said about net, analyses that can record it, the
-        datasheet's names for it per analysis)``."""
+        datasheet's names for it per analysis)``. *doc* is the editor's document
+        when the caller has it already."""
         bench, hier = self.current_bench(), self._hier
         if net_probe.is_ground(net):
             return "ground, always 0 V", (), {}
         if bench is None or hier is None:
             return "", (), {}
-        doc = self._window.editor_tab.current_document()
+        if doc is None:
+            doc = self._window.editor_tab.current_document()
         names = net_probe.captured(doc, bench.name, net)
         simulated = hier.nets is None or hier.nets.has(net)
         if names:
@@ -768,34 +795,65 @@ class SchematicTab(QWidget):
             "no waveforms in this testbench: it runs no transient, DC sweep or AC analysis",
             (), {})
 
+    def _bus_state(self) -> tuple[str, tuple[str, ...], dict[str, str]]:
+        """:meth:`_net_state` of all bits of the picked bus: a kind counts as
+        captured when every bit is."""
+        doc = self._window.editor_tab.current_document()
+        states = [self._net_state(n, doc) for n in self._bus]
+        kinds = tuple(k for k in net_probe.KIND_KEYS if any(k in s[1] for s in states))
+        names = {k: "" for k in kinds if all(k in s[2] for s in states)}
+        captured = sum(1 for s in states if s[2])
+        texts = {s[0] for s in states}
+        text = (texts.pop() if len(texts) == 1
+                else f"{captured} of {len(states)} bits captured")
+        return text, kinds, names
+
+    def _target(self) -> tuple[str, tuple[str, ...]]:
+        """What *Capture* acts on: its name and nets, the bus or the last net."""
+        if self._bus:
+            found = find_buses(self._bus)
+            name = (found[0].name if len(found) == 1 and len(found[0].bits) == len(self._bus)
+                    else f"{len(self._bus)} bits")
+            return name, self._bus
+        if not self._selected:
+            return "", ()
+        return net_probe.signal_name(self._selected[-1]), (self._selected[-1],)
+
+    def _target_state(self) -> tuple[str, tuple[str, ...], dict[str, str]]:
+        if self._bus:
+            return self._bus_state()
+        return self._net_state(self._selected[-1]) if self._selected else ("", (), {})
+
     def _update_net_line(self, hovered: NetShape | None = None) -> None:
         """The net under the mouse, else the selected one, with its button."""
-        net = self._selected[-1] if self._selected else None
-        text, kinds, names = self._net_state(net) if net else ("", (), {})
-        if hovered is not None and hovered.nets != (net,):
+        name, nets = self._target()
+        if hovered is not None and hovered.nets != nets:
             shown = ", ".join(hovered.nets)
             if len(hovered.nets) == 1:
                 shown = f"{net_probe.signal_name(shown)}: {self._net_state(shown)[0]}"
             self.net_label.setText(shown.rstrip(": "))
-        elif net:
-            self.net_label.setText(f"{net_probe.signal_name(net)}: {text}".rstrip(": "))
+            self.net_label.setToolTip(self.net_label.text())
+            # The button belongs to the selection, which costs 5 ms per bit.
+            return
+        text, kinds, names = self._target_state()
+        if nets:
+            self.net_label.setText(f"{name}: {text}".rstrip(": "))
         else:
             self.net_label.setText(self._nets_error)
         self.net_label.setToolTip(self.net_label.text())
         self.btn_capture.setVisible(bool(kinds))
-        if net and kinds:
+        if nets and kinds:
             several = len(kinds) > 1
             verb = "Stop capturing" if names and not several else "Capture"
-            self.btn_capture.setText(
-                f"{verb} {net_probe.signal_name(net)}{' …' if several else ''}")
+            self.btn_capture.setText(f"{verb} {name}{' …' if several else ''}")
 
     def _on_capture(self) -> None:
         if not self._selected:
             return
-        net = self._selected[-1]
-        _, kinds, names = self._net_state(net)
+        nets = self._target()[1]
+        _, kinds, names = self._target_state()
         if len(kinds) == 1:
-            self._set_captured(net, kinds[0], kinds[0] not in names)
+            self._set_captured(nets, kinds[0], kinds[0] not in names)
             return
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
@@ -805,15 +863,15 @@ class SchematicTab(QWidget):
                              checked=kind in names)
             # PySide passes no argument to a lambda with defaults.
             action.triggered.connect(lambda _on=False, k=kind, a=action:
-                                     self._set_captured(net, k, a.isChecked()))
+                                     self._set_captured(nets, k, a.isChecked()))
             menu.addAction(action)
         self.capture_menu = menu
         menu.popup(self.btn_capture.mapToGlobal(QPoint(0, self.btn_capture.height())))
 
-    def _set_captured(self, net: str, kind: str, on: bool) -> None:
+    def _set_captured(self, nets: tuple[str, ...], kind: str, on: bool) -> None:
         bench = self.current_bench()
         if bench is not None:
-            self._window.editor_tab.set_signal(bench.name, kind, net, on)
+            self._window.editor_tab.set_signals(bench.name, kind, nets, on)
             self._update_net_line()
 
     # ── Waveforms ─────────────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMessageBox, QWidget
 
 from chipify.gui_qt.services.overlay_draw import SlicedOverlayDraw
 from chipify.gui_qt.services.overlay_loader import OverlayLoader, OverlayRequest
@@ -96,7 +96,9 @@ class OverlayPlot(QObject):
             self.loading.emit()
             return
         self.cancel()
-        if req.loadable:
+        if req.error:
+            self.message(req.view, req.error)
+        elif req.loadable:
             self._paint(req, data)
         else:
             self.message(req.view, overlay_message(req.view, None))
@@ -169,7 +171,9 @@ class OverlayPlot(QObject):
         )
 
         def _done() -> None:
-            self._hover_state = CurveHoverState(painter.line_map, df, stim)
+            self._hover_state = CurveHoverState(
+                painter.line_map, df, stim, value_text=painter.value_text,
+                pick=painter.pick)
             self.hover.adopt_background()
             self.hover.prepare(self._hover_state)
             self._slicer = None
@@ -184,6 +188,12 @@ class OverlayPlot(QObject):
         """Write *req* as pgfplots CSV + .tex, with the curves on screen when
         they are its."""
         from chipify.gui_qt.services.latex_export import export_overlay_latex
+        if req.error:
+            QMessageBox.information(parent, "TeX Export", req.error)
+            return
+        data = self.data_for(req)
+        if data is None and req.groups and req.loadable:
+            data = req.load()
         df = self._state.active_df
         group_col = self._group()
         export_overlay_latex(
@@ -191,5 +201,5 @@ class OverlayPlot(QObject):
             req.equation_dicts,
             group_map=_tl.run_group_map(df, group_col), group_label=group_col,
             pass_map=_tl.run_pass_map(df), window=req.window,
-            data=self.data_for(req),
+            data=data,
         )

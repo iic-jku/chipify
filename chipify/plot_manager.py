@@ -6,8 +6,12 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.artist import Artist
+from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.markers import MarkerStyle
+from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
+from chipify import buses as _buses
 from chipify import data_loader as _dl
 from chipify import plot_data
 from chipify import settings
@@ -138,15 +142,59 @@ class _OverlayStyle(OverlayStyle):
     """
 
     def __init__(self, signals, run_ids, group_map=None, group_label="",
-                 pass_map=None):
+                 pass_map=None, bits=False):
         super().__init__(signals, run_ids, group_map=group_map,
                          group_label=group_label, pass_map=pass_map,
-                         shade=plt.cm.viridis)
+                         shade=plt.cm.viridis, bits=bits)
 
-    def legend_handles(self) -> list:
+    def legend_handles(self, roles=()) -> list:
+        """The handles, or only those whose colour key has one of *roles*."""
         return [Line2D([0], [0], color=self.resolve(key), linewidth=1.5,
                        linestyle=ls, label=label)
-                for key, ls, label in self.legend_entries()]
+                for key, ls, label in self.legend_entries()
+                if not roles or key[0] in roles]
+
+
+class _ValueTexts(Artist):
+    """The texts in the value boxes of a stacked plot's digital block.
+
+    Chosen and placed while drawing, so they fit after every zoom and resize
+    and in an export at another resolution.
+    """
+
+    _SIZE = 8.0
+
+    def __init__(self, ax, texts, x_scale: float, color) -> None:
+        super().__init__()
+        self._texts = [_buses.ValueText(t.pane, t.x0 * x_scale, t.x1 * x_scale, t.y, t.text)
+                       for t in texts]
+        self._color = color
+        self._font = FontProperties(size=self._SIZE)
+        #: What the last draw showed, for tests.
+        self.shown: list[str] = []
+        self.set_in_layout(False)
+        self.set_zorder(4)
+        ax.add_artist(self)
+
+    def draw(self, renderer) -> None:
+        ax = self.axes
+        if not self.get_visible() or ax is None:
+            return
+        _w, h, d = renderer.get_text_width_height_descent("0F", self._font, False)
+        fits = _buses.fitting_texts(self._texts, ax.get_xlim(), ax.bbox.width, _w / 2)
+        gc = renderer.new_gc()
+        gc.set_foreground(self._color)
+        gc.set_clip_rectangle(ax.bbox)
+        flip = renderer.get_canvas_width_height()[1] if renderer.flipy() else None
+        self.shown = [t for _x, _y, t in fits]
+        for x, y, text in fits:
+            px, py = ax.transData.transform((x, y))
+            w = renderer.get_text_width_height_descent(text, self._font, False)[0]
+            py = py - h / 2 + d
+            renderer.draw_text(gc, px - w / 2, py if flip is None else flip - py,
+                               text, self._font, 0)
+        gc.restore()
+        self.stale = False
 
 
 class PlotManager:
@@ -636,6 +684,7 @@ class PlotManager:
 _OVERLAY_TEXT: dict[str, dict[str, str]] = {
     "transient": {
         "x": "Time", "title": "Transient Overlay", "y": "Signal Value",
+        "stacked": "Transient",
         "empty": ("No transient data.\nRun a simulation with "
                   "transient_signals defined,\n"
                   "then select signals and click Refresh."),
@@ -645,6 +694,7 @@ _OVERLAY_TEXT: dict[str, dict[str, str]] = {
     },
     "dc": {
         "x": "Sweep", "title": "DC Sweep Overlay", "y": "Signal Value",
+        "stacked": "DC Sweep",
         "empty": ("No DC sweep data.\nRun a simulation with "
                   "dc_signals defined,\n"
                   "then select signals and click Refresh."),
@@ -743,10 +793,19 @@ class OverlayPainter:
         self.fig = fig
         self.data = data
         self.th = _resolve_theme(theme, bg_color=bg_color)
-        self.style = _OverlayStyle(data.signals, data.run_ids,
-                                   group_map=group_map, group_label=group_label,
-                                   pass_map=pass_map)
+        styling = {"group_map": group_map, "group_label": group_label,
+                   "pass_map": pass_map}
+        self.style = _OverlayStyle(data.signals, data.run_ids, **styling)
+        #: Per pane, for a stacked plot.
+        self.lane_styles = _OverlayStyle.for_lanes(data, **styling)
         self.line_map: dict = {}
+        #: For the hover of a stacked plot's digital signals:
+        #: ``{line: x -> value text}`` and ``{axes: (x, y) -> hit}``.
+        self.value_text: dict = {}
+        self.pick: dict = {}
+        #: Drawn above the curves by :meth:`finish`.
+        self.on_top: list = []
+        self._boxes: dict[int, tuple] = {}
         self.axes: dict[str, object] = {}
         self._next = 0
         self._rasterized = data.n_curves > 200
@@ -766,6 +825,9 @@ class OverlayPainter:
         already have the extent the curves will give them: what lets the GUI
         draw them in batches onto a finished background.
         """
+        if self.data.stacked:
+            self._setup_stacked()
+            return
         th, data = self.th, self.data
         fg = th["fg"]
         spec = data.spec
@@ -821,6 +883,92 @@ class OverlayPainter:
                     ax.update_datalim([(lim[0], lim[2]), (lim[1], lim[3])])
                     ax.autoscale_view()
 
+    def _setup_stacked(self) -> None:
+        """One axes per lane over a shared x axis.
+
+        Only the lowest lane has x ticks and one axes behind all of them draws
+        the grid: with both in every lane, 17 lanes took 0.8 s per redraw.
+        """
+        th, data = self.th, self.data
+        fg, lanes = th["fg"], data.lanes
+        self.fig.clf()
+        self.fig.patch.set_facecolor(th["bg"])
+        # No hspace here: tight_layout skips a grid with spacing of its own.
+        grid = self.fig.add_gridspec(len(lanes), 1,
+                                     height_ratios=[ln.height for ln in lanes])
+        back = self.fig.add_subplot(grid[:, 0])
+        back.set_facecolor(th["bg"])
+        back.set_navigate(False)
+        back.set_zorder(-1)
+        back.tick_params(left=False, labelleft=False, bottom=False, labelbottom=False)
+        for spine in back.spines.values():
+            spine.set_visible(False)
+        back.grid(True, axis="x", linestyle="--", alpha=0.2, color=th["grid"])
+        few = len(lanes) <= 6
+        self.axes = {}
+        for i, lane in enumerate(lanes):
+            ax = self.fig.add_subplot(grid[i, 0], sharex=back)
+            self.axes[lane.pane] = ax
+            ax.set_facecolor("none")
+            for spine in ax.spines.values():
+                spine.set_edgecolor(th["spine"])
+            if i < len(lanes) - 1:
+                ax.xaxis.set_visible(False)
+            else:
+                ax.tick_params(axis="x", bottom=True, labelbottom=True, colors=fg)
+                label = _OVERLAY_TEXT[data.view]["x"]
+                ax.set_xlabel(f"{label} ({data.x_unit})" if data.x_unit else label,
+                              color=fg)
+            ax.tick_params(axis="y", colors=fg, labelsize=8)
+            _x0, _x1, lo, hi = data.limits.get(lane.pane, (0.0, 1.0, 0.0, 1.0))
+            if lane.kind == "digital":
+                n = len(lane.rows)
+                ax.set_ylim(0, n)
+                ax.yaxis.set_major_locator(FixedLocator([n - k - 0.5 for k in range(n)]))
+                ax.set_yticklabels(lane.rows)
+                ax.tick_params(axis="y", length=0, labelsize=9)
+                continue
+            pad = 0.08 * (hi - lo) or 0.1 * abs(hi) or 1.0
+            ax.set_ylim(lo - pad, hi + pad)
+            ax.set_ylabel(lane.label, color=fg, rotation=0, ha="right", va="center",
+                          fontsize=9)
+            ax.yaxis.set_major_locator(MaxNLocator(4 if few else 2,
+                                                   integer=lane.kind == "value"))
+            if lane.kind == "value":
+                ax.yaxis.set_major_formatter(FuncFormatter(
+                    lambda v, _pos, ln=lane: _buses.format_value(
+                        int(v) % (1 << ln.bits), ln.bits, ln.format, prefix=True)
+                    if data.limits[ln.pane][2] <= v <= data.limits[ln.pane][3] else ""))
+        extents = list(data.limits.values())
+        if extents:
+            x0, x1 = min(e[0] for e in extents), max(e[1] for e in extents)
+            back.set_xlim((x0, x1) if x1 > x0 else (x0 - 0.5, x1 + 0.5))
+        style = next(iter(self.lane_styles.values()))
+        title = f"{_OVERLAY_TEXT[data.view]['stacked']} — {data.n_runs} run(s)"
+        if style.grouped:
+            title += f"  grouped by {style.group_label}"
+        elif data.n_runs > 1:
+            title += "  (color = run index)"
+        self.axes[lanes[0].pane].set_title(title, color=fg, pad=10)
+
+    def layout(self) -> None:
+        """Fit the axes into the figure."""
+        self.fig.tight_layout()
+        if self.data.stacked:
+            # tight_layout spaces the lanes for x labels they do not have.
+            self.fig.subplots_adjust(hspace=0.12)
+
+    def _digital_hit(self, x: float, y: float):
+        """The value box under (x, y) as the hover's hit, else None: a box is
+        pointed at by its inside, not by its outline."""
+        box = self._boxes.get(int(np.floor(y)))
+        if box is None:
+            return None
+        line, run_id, signal, x0, x1 = box
+        if not x0 <= x <= x1:
+            return None
+        return line, (run_id, signal), x, np.floor(y) + 0.5, x
+
     def add(self, count: int | None = None) -> list:
         """Create the next *count* curves (all that are left by default)."""
         data, style = self.data, self.style
@@ -831,6 +979,9 @@ class OverlayPainter:
         for curve in data.curves[self._next:end]:
             ax = self.axes[curve.pane]
             x = curve.x * scale if scale != 1.0 else curve.x
+            if data.stacked:
+                lines.append(self._add_to_lane(ax, x, curve))
+                continue
             (line,) = ax.plot(x, curve.y, color=style.color(curve.run_id, curve.signal),
                               linestyle=style.linestyle(curve.signal),
                               alpha=data.alpha, linewidth=0.8,
@@ -844,12 +995,31 @@ class OverlayPainter:
         self._next = end
         return lines
 
+    def _add_to_lane(self, ax, x, curve):
+        """Draw *curve* in its lane of a stacked plot."""
+        data, style = self.data, self.lane_styles[curve.pane]
+        boxed = curve.pane == "digital" and curve.signal in data.formats
+        many = len(data.files) * (len(style.signals) if style.bits else 1)
+        (line,) = ax.plot(
+            x, curve.y, color=style.resolve(style.lane_color_key(curve.run_id, curve.signal)),
+            alpha=1.0 if boxed or many <= 50 else max(0.05, 50.0 / many),
+            linewidth=0.8, rasterized=self._rasterized, scalex=False, scaley=False)
+        self.line_map[line] = (curve.run_id, curve.signal)
+        if curve.decoded is not None:
+            self.value_text[line] = (
+                lambda at, c=curve: data.value_text(c, at / data.x_scale))
+        if boxed:
+            self._boxes[int(np.floor((curve.y.min() + curve.y.max()) / 2))] = (
+                line, curve.run_id, curve.signal, float(x.min()), float(x.max()))
+            self.pick[ax] = self._digital_hit
+        return line
+
     def legend_axes(self):
         """The axes that carries the legend (the magnitude pane of a Bode)."""
         return self.axes["mag" if "mag" in self.axes else ""]
 
     def finish(self):
-        """Add the legend; returns it.
+        """Add the legend; returns it (None when a stacked plot needs none).
 
         ``loc="best"`` tests every vertex of every curve against each
         candidate place, on every draw: 0.7 s at 1800 curves, a freeze of its
@@ -857,12 +1027,35 @@ class OverlayPainter:
         count where the overlay is rasterised anyway it takes the upper right.
         """
         th = self.th
+        if self.data.stacked:
+            return self._finish_stacked()
         many = self.data.n_curves > _BEST_LEGEND_MAX_CURVES
         return self.legend_axes().legend(
             handles=self.style.legend_handles(),
             loc="upper right" if many else "best",
             facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
             labelcolor=th["legend_text"], fontsize=9)
+
+
+    def _finish_stacked(self):
+        """Value texts, the ends of every bus's colour scale and, on the first
+        lane, what the colours of all lanes mean."""
+        th, legend = self.th, None
+        for i, lane in enumerate(self.data.lanes):
+            ax, style = self.axes[lane.pane], self.lane_styles[lane.pane]
+            roles = (("group", "fail") if i == 0 else ()) + ("bit",)
+            handles = style.legend_handles(roles)
+            if handles:
+                legend = ax.legend(
+                    handles=handles, loc="upper right", ncols=len(handles),
+                    facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
+                    labelcolor=th["legend_text"], fontsize=8, borderpad=0.3,
+                    handlelength=1.2, columnspacing=1.0)
+                self.on_top.append(legend)
+            if lane.kind == "digital":
+                self.on_top.append(_ValueTexts(
+                    ax, self.data.texts, self.data.x_scale, th["fg"]))
+        return legend
 
 
 def draw_waveform(view: str, fig, canvas, adir: str, run_ids: list,
@@ -897,7 +1090,7 @@ def draw_waveform(view: str, fig, canvas, adir: str, run_ids: list,
     painter.setup()
     painter.add()
     painter.finish()
-    fig.tight_layout()
+    painter.layout()
     canvas.draw()
     return painter.line_map
 

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from chipify import data_loader as _dl
 from chipify import spectrum as _spectrum
+from chipify.buses import LAYOUTS
 from chipify.reports import PLOT_TYPES, PlotSpec, ReportsConfig
 from chipify.uikit.services import transient_loader as _tl
 from chipify.uikit.services import yaml_editor_service as _ye
@@ -62,6 +63,7 @@ _FIELD_KIND: dict[str, str] = {
     "bins": "bins",
     "zoom": "bool",
     "window": "window",
+    "layout": "layout",
 }
 
 
@@ -405,8 +407,8 @@ class ReportsPanel(QWidget):
         if key in spec.options:
             return
         value = self._displayed_value(widget)
-        if value in (None, "", [], False):
-            return
+        if value in (None, "", [], False) or (key, value) == ("layout", LAYOUTS[0]):
+            return          # the overlay is what a plot without the key is
         spec.options[key] = value
 
     def _make_field(self, spec: PlotSpec, key: str) -> QWidget:
@@ -443,6 +445,7 @@ class ReportsPanel(QWidget):
             "fit": _FIT_CURVES,
             "bins": _BINS,
             "window": list(_spectrum.WINDOWS),
+            "layout": list(LAYOUTS),
         }.get(kind, [])
         combo.addItems([str(i) for i in items])
         if value is not None:

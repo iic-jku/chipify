@@ -218,8 +218,7 @@ def test_plots_tab_spectrum_view(window, tmp_path):
     assert pt.window_combo.isVisibleTo(pt)
     # The spectrum exports its FFTs as TeX, like every other view.
     assert pt.btn_latex.isEnabled()
-    assert [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())] \
-        == ["v(out)"]
+    assert [i.text(0) for i in pt._signal_items()] == ["v(out)"]
 
     pt.window_combo.setCurrentIndex(pt.window_combo.findData("blackman_harris"))
     pt._redraw()
@@ -1914,7 +1913,7 @@ def test_plots_tab_hover_names_the_run_under_the_cursor(window, tmp_path):
 
     pt = window.plots_tab
     pt.signal_list.clearSelection()
-    pt.signal_list.findItems("v(out)", Qt.MatchExactly)[0].setSelected(True)
+    pt.signal_list.findItems("v(out)", Qt.MatchExactly, 0)[0].setSelected(True)
     pt._redraw()
     pt.wait_idle()
     assert pt._hover_state is not None and pt._hover_state.line_map
@@ -2426,11 +2425,10 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
     pt._on_kind_change()
     assert pt.btn_latex.isEnabled()
     assert not pt.window_combo.isVisible()
-    items = [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())]
+    items = [i.text(0) for i in pt._signal_items()]
     assert items == ["onoise_spectrum", "inoise_spectrum"]
-    for i in range(pt.signal_list.count()):
-        pt.signal_list.item(i).setSelected(pt.signal_list.item(i).text()
-                                           == "onoise_spectrum")
+    for item in pt._signal_items():
+        item.setSelected(item.text(0) == "onoise_spectrum")
     _select(pt.group_combo, "temp")
     pt._redraw()
     pt.wait_idle()

@@ -40,6 +40,8 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from chipify import buses as _buses
+
 log = logging.getLogger("chipify.overlay_data")
 
 #: One column of a waveform CSV.
@@ -237,6 +239,33 @@ class Curve:
     y: Array
     #: Index of the file it came from in :attr:`OverlayData.files`.
     source: int = 0
+    #: The value behind the drawn line of a stacked plot's digital signal.
+    decoded: _buses.Decoded | None = None
+
+
+@dataclass
+class Lane:
+    """One pane of a stacked plot."""
+
+    #: ``wave``: one signal's waveforms. ``bus``: the waveforms of a bus's bits.
+    #: ``value``: a bus's value as a staircase per run. ``digital``: the block
+    #: of rows, one per logic signal or per run of a digital bus.
+    kind: str
+    pane: str
+    label: str = ""
+    #: The :attr:`Curve.signal` names in it.
+    signals: list[str] = field(default_factory=list)
+    #: ``value``: how its numbers are written.
+    bits: int = 1
+    format: str = ""
+    #: ``digital``: the row names from the top, row *i* centred at
+    #: ``len(rows) - i - 0.5``.
+    rows: list[str] = field(default_factory=list)
+
+    @property
+    def height(self) -> float:
+        """Relative to an analog lane."""
+        return max(0.5, 0.3 * len(self.rows)) if self.kind == "digital" else 1.0
 
 
 @dataclass
@@ -262,10 +291,32 @@ class OverlayData:
     limits: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     cancelled: bool = False
     window: str = ""
+    #: A stacked plot's panes from the top; empty for an overlay.
+    lanes: list[Lane] = field(default_factory=list)
+    #: The texts of its value boxes.
+    texts: list[_buses.ValueText] = field(default_factory=list)
+    #: signal -> ``(bits, format)`` of its digital buses.
+    formats: dict[str, tuple[int, str]] = field(default_factory=dict)
 
     @property
     def spec(self) -> ViewSpec:
         return VIEWS[self.view]
+
+    @property
+    def stacked(self) -> bool:
+        return bool(self.lanes)
+
+    @property
+    def panes(self) -> tuple[str, ...]:
+        return tuple(ln.pane for ln in self.lanes) or self.spec.panes
+
+    def value_text(self, curve: Curve, x: float) -> str:
+        """What *curve*, a digital one, is worth at *x* (in the CSV's unit)."""
+        value = curve.decoded.at(x) if curve.decoded is not None else None
+        if value is None:
+            return ""
+        bits, fmt = self.formats.get(curve.signal, (1, "unsigned"))
+        return _buses.format_value(value, bits, fmt, prefix=True)
 
     @property
     def run_ids(self) -> list[str]:
@@ -334,6 +385,129 @@ def _spectrum_transform(window: str) -> tuple[str, Transform]:
     return name, _to_spectrum
 
 
+#: Most runs a digital bus shows as rows of value boxes; more become staircases.
+MAX_BUS_ROWS = 8
+
+#: Half the height of a row's box or logic trace; rows are 1 apart.
+_ROW_HALF = 0.36
+
+
+def _box_outline(edges: Array, y: float) -> tuple[Array, Array]:
+    """The boxes between *edges* as one line: along the top with a stroke down
+    and up at every edge, back along the bottom. Upright strokes, so an edge
+    is where it is at any zoom."""
+    top, low = y + _ROW_HALF, y - _ROW_HALF
+    inner = np.repeat(edges[1:-1], 3)
+    xs = np.concatenate([edges[:1], edges[:1], inner, edges[-1:], edges[-1:], edges[:1]])
+    ys = np.concatenate([[low, top], np.tile([top, low, top], len(edges) - 2),
+                         [top, low, low]])
+    return xs, ys
+
+
+def _stairs(dec: _buses.Decoded, values: Iterable[float]) -> tuple[Array, Array]:
+    return np.repeat(dec.edges, 2)[1:-1], np.repeat(np.asarray(list(values), dtype=float), 2)
+
+
+def _stack(data: OverlayData, groups: Iterable[_buses.SignalGroup],
+           loaded: list[tuple[int, str, dict[str, Any]]],
+           cancel: Callable[[], bool] | None) -> None:
+    """Fill *data* with the lanes and curves of a stacked plot."""
+    x_col = data.spec.x_col
+    digital = Lane("digital", "digital")
+    #: ``(curve without y, row, box or logic)``: y needs the number of rows.
+    rows: list[tuple[int, str, str, _buses.Decoded, int, bool]] = []
+
+    def _levels(cols: dict[str, Any], names: Iterable[str]) -> Array:
+        return np.array([np.asarray(cols[n], dtype=float) for n in names])
+
+    def _wave(lane: Lane) -> None:
+        for source, rid, cols in loaded:
+            for sig in lane.signals:
+                if sig in cols:
+                    data.curves.append(Curve(rid, sig, lane.pane, np.asarray(cols[x_col]),
+                                             np.asarray(cols[sig]), source))
+        data.lanes.append(lane)
+
+    for g in groups:
+        if cancel is not None and cancel():
+            data.cancelled = True
+            return
+        runs = [r for r in loaded if all(b in r[2] for b in g.bits)]
+        if not runs:
+            continue
+        given = dict(g.thresholds)
+
+        def _threshold(rid: str, levels: Array) -> float:
+            own = given.get(rid)
+            return _buses.auto_threshold(levels) if own is None else own
+
+        fmt = g.format
+        if not g.is_bus:
+            fmt = "logic" if fmt == "logic" else "analog"
+        elif fmt == "auto":
+            stats = _buses.BusStats(len(g.bits))
+            for _i, rid, cols in runs:
+                levels = _levels(cols, g.bits)
+                stats.add(cols[x_col], levels, _threshold(rid, levels))
+            fmt = stats.format()
+
+        if fmt == "analog":
+            _wave(Lane("bus" if g.is_bus else "wave", g.name, g.name, list(g.bits)))
+        elif fmt == "bits":
+            for bit in reversed(g.bits):
+                _wave(Lane("wave", bit, bit, [bit]))
+        elif fmt == "logic":
+            for bit in reversed(g.bits):
+                row = len(digital.rows)
+                digital.rows.append(bit)
+                digital.signals.append(bit)
+                for source, rid, cols in runs:
+                    levels = _levels(cols, g.bits)
+                    dec = _buses.decode(cols[x_col], _levels(cols, [bit]),
+                                        _threshold(rid, levels))
+                    if dec is not None:
+                        rows.append((source, rid, bit, dec, row, False))
+        else:
+            n = len(g.bits)
+            data.formats[g.name] = (n, fmt)
+            decoded = []
+            for source, rid, cols in runs:
+                levels = _levels(cols, g.bits)
+                dec = _buses.decode(cols[x_col], levels, _threshold(rid, levels))
+                if dec is not None:
+                    decoded.append((source, rid, dec))
+            if len(decoded) > MAX_BUS_ROWS:
+                for source, rid, dec in decoded:
+                    shown = ([_buses.signed_value(v, n) for v in dec.values]
+                             if fmt == "signed" else dec.values)
+                    x, y = _stairs(dec, shown)
+                    data.curves.append(Curve(rid, g.name, g.name, x, y, source, dec))
+                data.lanes.append(Lane("value", g.name, g.name, [g.name], n, fmt))
+                continue
+            digital.signals.append(g.name)
+            for k, (source, rid, dec) in enumerate(decoded):
+                rows.append((source, rid, g.name, dec, len(digital.rows), True))
+                run = f"#{int(rid)}" if rid.isdigit() else rid
+                digital.rows.append(
+                    (f"{g.name} {fmt}" if k == 0 else "")
+                    + (f"  {run}" if len(decoded) > 1 else ""))
+
+    for source, rid, name, dec, row, box in rows:
+        y0 = len(digital.rows) - row - 0.5
+        if box:
+            x, y = _box_outline(dec.edges, y0)
+            bits, fmt = data.formats[name]
+            data.texts += [
+                _buses.ValueText("digital", float(a), float(b), y0,
+                                 _buses.format_value(v, bits, fmt))
+                for a, b, v in zip(dec.edges[:-1], dec.edges[1:], dec.values)]
+        else:
+            x, y = _stairs(dec, (y0 + _ROW_HALF * (2 * v - 1) for v in dec.values))
+        data.curves.append(Curve(rid, name, "digital", x, y, source, dec))
+    if digital.rows:
+        data.lanes.append(digital)
+
+
 def load_overlay(
     view: str,
     adir: str,
@@ -343,6 +517,7 @@ def load_overlay(
     equations: list[dict[str, str]] | None = None,
     window: str = "",
     testbench: str = "",
+    groups: Iterable[_buses.SignalGroup] = (),
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int], None] | None = None,
     cache: WaveformCache | None = None,
@@ -353,11 +528,15 @@ def load_overlay(
     ``transient_equations`` (computed per file, a failing one skipped);
     *window* is the spectrum's FFT window (an unknown name raises ValueError
     before anything is read). *testbench* leaves out every other testbench's
-    files, whose signals may have the same names. *cancel* is polled between files; a cancelled
+    files, whose signals may have the same names. *groups* (their bits are the
+    *signals*) asks for a stacked plot instead: a lane per signal or bus, see
+    :class:`Lane`; its thresholds are per run already. *cancel* is polled between files; a cancelled
     load returns with ``cancelled`` set. *progress* gets ``(done, total)``.
     """
     spec = VIEWS[view]
     signals = list(signals)
+    groups = tuple(groups)
+    loaded: list[tuple[int, str, dict[str, Any]]] = []
     transform = None
     data = OverlayData(view=view, signals=signals)
     if view == "spectrum":
@@ -383,7 +562,9 @@ def load_overlay(
             from chipify.uikit.services.equation_service import apply_transient_equations
             df = apply_transient_equations(pd.DataFrame(dict(cols)), equations)
             cols = {str(c): df[c].to_numpy() for c in df.columns}
-        for sig in signals:
+        if groups:
+            loaded.append((i, rid, cols))
+        for sig in (() if groups else signals):
             try:
                 series = _signal_series(view, cols, sig, transform)
             except ValueError as exc:
@@ -399,10 +580,13 @@ def load_overlay(
         if progress is not None:
             progress(i + 1, total)
 
+    if groups:
+        _stack(data, groups, loaded, cancel)
+
     if view == "transient" and data.curves:
         data.x_scale, data.x_unit = time_autoscale(x_max)
 
-    for pane in spec.panes:
+    for pane in data.panes:
         xs = [c for c in data.curves if c.pane == pane]
         x_ext = [e for e in (_extent(c.x, spec.x_log) for c in xs) if e]
         y_ext = [e for e in (_extent(c.y, spec.y_log) for c in xs) if e]

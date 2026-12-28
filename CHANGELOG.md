@@ -31,6 +31,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   come from xschem's connectivity, so unnamed nets, ports, buses and array
   instances work too. Nets of schematics that are not simulated cannot be
   picked.
+- **Buses in the waveform plots.** Signals whose names differ only in
+  consecutive numbers (`out3` … `out0`, `d[7]` … `d[0]`, `d<1>`, `d<0>`) are
+  one entry of the signal list, `out[3:0]`, which opens to its bits. The new
+  *Layout: Stacked* of the Plots tab, the dashboard and the Schematic tab's
+  panel draws transient and DC sweep plots with one lane per analog signal or
+  bus over a shared axis, and digital buses as rows of boxes with their value
+  (hex, unsigned, signed or binary) below them. With more than eight runs a
+  digital bus becomes a lane with its value as a staircase per run. The format
+  is chosen from the waveforms: a bus between its levels for much of the time,
+  or the outputs of a comparator bank, is drawn as waveforms in one lane. A
+  right-click on a signal changes the format, the threshold and the bit order;
+  the choice is saved in the datasheet's new `buses:` block. Reports take
+  `layout: stacked` and bus names in `signals:`; PNG, SVG and TeX export
+  include the lanes and values. *Overlay* stays the default.
+- **A whole bus in the Schematic tab**: a click on a bus also offers
+  *All N bits*, which captures and plots them together.
 - **The Datasheet Editor has a tab bar**: *Sweep Parameters*, *Testbenches*,
   *Equations* and *Reports*, instead of three columns side by side and a
   Reports dialog. Each part gets the full width, so no field is cut off.

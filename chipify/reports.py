@@ -100,11 +100,11 @@ PLOT_TYPES: dict[str, PlotType] = {
         supports_latex=True,
     ),
     "transient": PlotType(
-        "transient", optional=("signals", "group", "runs"),
+        "transient", optional=("signals", "group", "runs", "layout"),
         kind="transient", supports_latex=True,
     ),
     "dc": PlotType(
-        "dc", optional=("signals", "group", "runs"),
+        "dc", optional=("signals", "group", "runs", "layout"),
         kind="dc", supports_latex=True,
     ),
     "bode": PlotType(

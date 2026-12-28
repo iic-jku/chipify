@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from chipify import buses as _buses
 from chipify.bode import continuous_phase
 from chipify.overlay_style import OverlayStyle
 from chipify.palette import category_color
@@ -119,7 +120,8 @@ def _build_xy_table(data) -> tuple[pd.DataFrame, list[tuple[str, str, str, str]]
             x = np.asarray(curve.x, dtype=float)
             cols[x_name] = x * data.x_scale if data.x_scale != 1.0 else x
             x_names[xkey] = x_name
-        suffix_tok = f"_{curve.pane}" if curve.pane else ""
+        # A lane is named like its signal, with brackets that end a pgfplots option.
+        suffix_tok = f"_{curve.pane}" if curve.pane and not data.stacked else ""
         col_name = _unique(f"r_{rid_tok}_{_safe_col(curve.signal)}{suffix_tok}")
         cols[col_name] = np.asarray(curve.y, dtype=float)
         series_keys.append((curve.run_id, curve.signal, curve.pane, col_name))
@@ -149,7 +151,7 @@ def _build_xy_table(data) -> tuple[pd.DataFrame, list[tuple[str, str, str, str]]
 _TEX_DASH = {"--": "dashed", "-.": "dashdotted", ":": "dotted"}
 
 #: Colour key role (``OverlayStyle.color_key``) -> ``\definecolor`` name prefix.
-_TEX_COLOR_PREFIX = {"group": "cfGrp", "signal": "cfSig", "run": "cfRun"}
+_TEX_COLOR_PREFIX = {"group": "cfGrp", "signal": "cfSig", "run": "cfRun", "bit": "cfBit"}
 
 
 def _rgb_tex(color) -> str:
@@ -346,6 +348,11 @@ def _write_single_axis_overlay(view, out_dir, name, adir, run_ids, signals,
     csv_filename = f"{name}_plot.csv"
     csv_path = Path(out_dir) / csv_filename
     table.to_csv(csv_path, index=False)
+    if data.stacked:
+        return csv_path, _write_stacked_tex(
+            out_dir, name, table, csv_filename, series_keys, series_x, data,
+            group_map, group_label, pass_map, xlabel=xlabel,
+            title=title_prefix.removesuffix(" Overlay"))
     styles = _chipify_curve_styles(series_keys, data.signals, data.run_ids,
                                    group_map, group_label, pass_map)
     tex_path = _write_overlay_tex(
@@ -354,6 +361,120 @@ def _write_single_axis_overlay(view, out_dir, name, adir, run_ids, signals,
         title_prefix=title_prefix,
     )
     return csv_path, tex_path
+
+
+def _write_stacked_tex(out_dir, name, table, csv_filename, series_keys, series_x,
+                       data, group_map, group_label, pass_map, *, xlabel, title):
+    """Emit a stacked plot: a ``groupplot`` with the figure's lanes, colours and
+    value texts."""
+    # A digit in \tiny is 3.4 pt wide.
+    width, lane_cm, digit_cm = 10.0, 1.5, 0.12
+    styles = OverlayStyle.for_lanes(data, group_map=group_map, group_label=group_label,
+                                    pass_map=pass_map, shade=_viridis)
+    names: dict[tuple, str] = {}
+
+    def _color(style, key) -> str:
+        if key[0] == "fail":
+            tex = "cfFail"
+        elif key[0] == "bit":
+            # Buses of different widths shade the same bit differently.
+            tex = f"cfBit{len(style.signals)}x{key[1]}"
+        else:
+            tex = f"{_TEX_COLOR_PREFIX[key[0]]}{key[1]}"
+        names[(tex, _rgb_tex(style.resolve(key)))] = tex
+        return tex
+
+    extents = list(data.limits.values())
+    x0, x1 = min(e[0] for e in extents), max(e[1] for e in extents)
+    if x1 <= x0:
+        x0, x1 = x0 - 0.5, x1 + 0.5
+
+    def _labels(values, texts) -> str:
+        # Braces keep a comma or bracket of a name inside its label.
+        return (f"ytick={{{','.join(f'{v:g}' for v in values)}}}, "
+                f"yticklabels={{{','.join('{' + _tex_escape(t) + '}' for t in texts)}}}")
+
+    blocks: list[str] = []
+    for i, lane in enumerate(data.lanes):
+        style = styles[lane.pane]
+        opts = [f"height={lane_cm * lane.height:.2f}cm"]
+        if i == 0:
+            head = f"{title} \\textemdash{{}} {data.n_runs} run(s)"
+            if style.grouped:
+                head += f", grouped by {_tex_escape(style.group_label)}"
+            opts.append(f"title={{{head}}}")
+        if i == len(data.lanes) - 1:
+            opts.append(f"xlabel={{{xlabel}}}")
+        _x0, _x1, lo, hi = data.limits.get(lane.pane, (0.0, 1.0, 0.0, 1.0))
+        if lane.kind == "digital":
+            n = len(lane.rows)
+            opts += [f"ymin=0, ymax={n}, ytick style={{draw=none}}",
+                     _labels([n - k - 0.5 for k in range(n)], lane.rows)]
+        else:
+            pad = 0.08 * (hi - lo) or 0.1 * abs(hi) or 1.0
+            opts += [f"ymin={lo - pad:.6g}, ymax={hi + pad:.6g}",
+                     f"ylabel={{{_tex_escape(lane.label)}}}"]
+            if lane.kind == "value":
+                ticks = sorted({int(lo), int(hi)})
+                opts.append(_labels(ticks, [_buses.format_value(
+                    v % (1 << lane.bits), lane.bits, lane.format, prefix=True)
+                    for v in ticks]))
+        lines = [f"    \\nextgroupplot[{', '.join(opts)}]"]
+        roles = (("group", "fail") if i == 0 else ()) + ("bit",)
+        for key, _ls, label in style.legend_entries():
+            if key[0] in roles:
+                lines += [f"    \\addlegendimage{{color={_color(style, key)}, line width=1pt}}",
+                          f"    \\addlegendentry{{{_tex_escape(label)}}}"]
+        many = len(data.files) * (len(style.signals) if style.bits else 1)
+        for rid, sig, pane, col in series_keys:
+            if pane != lane.pane:
+                continue
+            boxed = pane == "digital" and sig in data.formats
+            alpha = 1.0 if boxed or many <= 50 else max(0.05, 50.0 / many)
+            color = _color(style, style.lane_color_key(rid, sig))
+            lines.append(f"    \\addplot [color={color}, no marks, line width=0.5pt,"
+                         f" opacity={alpha:.3f}] table [x={series_x[col]}, y={col}]"
+                         f" {{\\datatable}};")
+        if lane.kind == "digital":
+            texts = [_buses.ValueText(t.pane, t.x0 * data.x_scale, t.x1 * data.x_scale,
+                                      t.y, t.text) for t in data.texts]
+            lines += [f"    \\node[font=\\tiny] at (axis cs:{x:.8g},{y:g}) {{{text}}};"
+                      for x, y, text in _buses.fitting_texts(
+                          texts, (x0, x1), width, digit_cm)]
+        blocks.append("\n".join(lines))
+
+    tex_content = (
+        f"{_large_figure_note(table)}% {title}, stacked\n"
+        "% Requires: \\usepgfplotslibrary{groupplots}\n"
+        f"\\pgfplotstableread[col sep=comma]{{{csv_filename}}}\\datatable\n\n"
+        f"{_emit_color_defs([(tex, rgb) for tex, rgb in names])}"
+        "\\begin{center}\n"
+        "\\begin{tikzpicture}\n"
+        "\\begin{groupplot}[\n"
+        "    group style={\n"
+        f"        group size=1 by {len(data.lanes)}, vertical sep=3pt,\n"
+        "        xticklabels at=edge bottom,\n"
+        "    },\n"
+        f"    scale only axis, width={width:g}cm, xmin={x0:.8g}, xmax={x1:.8g},\n"
+        "    xmajorgrids, grid style={solid, gray!20},\n"
+        "    scaled x ticks=false, scaled y ticks=false, max space between ticks=25pt,\n"
+        "    y tick label style={font=\\scriptsize, /pgf/number format/.cd, fixed, precision=3},\n"
+        "    ylabel style={rotate=-90, anchor=east, font=\\small},\n"
+        "    legend columns=-1,\n"
+        "    legend style={\n"
+        "        fill=white, draw=black!30, rounded corners=1pt,\n"
+        "        at={(0.99,0.95)}, anchor=north east, font=\\tiny\n"
+        "    },\n"
+        "    axis line style={thick}, tick style={thick, black}\n"
+        "]\n"
+        + "\n".join(blocks) + "\n"
+        "\\end{groupplot}\n"
+        "\\end{tikzpicture}\n"
+        "\\end{center}\n"
+    )
+    tex_path = Path(out_dir) / f"{name}_plot.tex"
+    tex_path.write_text(tex_content, encoding="utf-8")
+    return tex_path
 
 
 def generate_transient_latex_export(

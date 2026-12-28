@@ -25,6 +25,7 @@ from typing import Any
 
 import pandas as pd
 
+from chipify import buses as _buses
 
 log = logging.getLogger("chipify.uikit.services.transient")
 
@@ -201,6 +202,81 @@ def list_kind_signals(stim: Any, kind: str) -> list[str]:
             if name and name not in seen:
                 seen.append(name)
     return seen
+
+
+#: The waveform views that can be stacked.
+STACKED_VIEWS = ("transient", "dc")
+
+#: UI label -> ``layout:`` value, for every surface that draws waveforms.
+LAYOUT_LABELS: dict[str, str] = {"Overlay": "overlay", "Stacked": "stacked"}
+LAYOUT_TIP = ("Overlay: every curve in one set of axes. Stacked: one lane per "
+              "analog signal or bus over a shared axis, digital signals as rows "
+              "below them.")
+
+
+def signal_choices(stim: Any, kind: str) -> list[tuple[str, _buses.Bus | None]]:
+    """What a signal list offers for *kind*: ``(name, bus or None)``, every bus
+    once in place of its first bit."""
+    return _buses.with_buses(list_kind_signals(stim, kind))
+
+
+def bus_thresholds(df: pd.DataFrame, run_ids: list[str], key: str,
+                    text: str) -> dict[str, float]:
+    """``run_id -> volts`` of a ``threshold:``, a number or an expression of the
+    parameters. Raises ValueError with a message for the user."""
+    try:
+        return dict.fromkeys(run_ids, float(text))
+    except ValueError:
+        pass
+    import numpy as np
+
+    from chipify.expression import ExpressionError, SafeEvaluator
+    what = f"The threshold {text!r} of {key} in the datasheet's 'buses:' "
+    rows = df.assign(run_id=padded_run_ids(df)).drop_duplicates("run_id").set_index("run_id")
+    rows = rows.loc[[r for r in run_ids if r in rows.index]]
+    names = {str(c): pd.to_numeric(rows[c], errors="coerce").to_numpy(dtype=float)
+             for c in rows.columns if str(c).isidentifier()}
+    try:
+        value = np.asarray(SafeEvaluator().evaluate_scalar(text, names), dtype=float)
+        values = np.broadcast_to(value, (len(rows),))
+    except (ExpressionError, TypeError, ValueError) as exc:
+        raise ValueError(f"{what}cannot be computed:\n{exc}") from None
+    if not np.isfinite(values).all():
+        raise ValueError(f"{what}is no number for every selected run.")
+    return dict(zip(rows.index, values.tolist()))
+
+
+def waveform_selection(stim: Any, df: pd.DataFrame | None, kind: str, names: list[str],
+                       run_ids: list[str], stacked: bool,
+                       available: list[str] | None = None) -> dict[str, Any]:
+    """The signals to read for the selected *names*, which may be buses, and
+    with *stacked* the lanes to draw them in.
+
+    ``{"signals": …, "groups": …, "error": …}``, as the overlay loader's request
+    takes them. *available* are the signals the buses are looked for in, by
+    default the datasheet's, whose order an overlay then keeps.
+    """
+    ordered = available is None
+    available = list_kind_signals(stim, kind) if available is None else available
+    signals = _buses.expand(names, available)
+    if ordered and not stacked:
+        place = {sig: i for i, sig in enumerate(available)}
+        signals.sort(key=lambda sig: place.get(sig, len(place)))
+    if not stacked:
+        return {"signals": signals, "groups": (), "error": ""}
+    settings = getattr(stim, "buses", None) or {}
+    thresholds: dict[str, dict[str, float]] = {}
+    error = ""
+    for name in names:
+        key = _buses.settings_key(name, available)
+        own = settings.get(key)
+        if own is not None and own.threshold and df is not None:
+            try:
+                thresholds[key] = bus_thresholds(df, run_ids, key, own.threshold)
+            except ValueError as exc:
+                error = error or str(exc)
+    return {"signals": signals, "error": error,
+            "groups": _buses.make_groups(names, available, settings, thresholds)}
 
 
 # ── Generic helpers ──────────────────────────────────────────────────────────

@@ -358,8 +358,13 @@ class CurveHoverState:
     this object's identity.
     """
 
-    def __init__(self, line_map, df=None, stim=None):
+    def __init__(self, line_map, df=None, stim=None, *, value_text=None, pick=None):
         self.line_map = line_map or {}
+        #: ``{line: x -> text}`` where the height of a curve is not its value,
+        #: and ``{axes: (x, y) -> hit or None}`` asked before the nearest curve
+        #: (``OverlayPainter.value_text`` / ``pick``).
+        self.value_text = value_text or {}
+        self.pick = pick or {}
         self.df = df           # the results frame the overlay was drawn from
         self.stim = stim       # util.Stimuli or None
 
@@ -681,7 +686,9 @@ class CurveHoverManager:
         if index is None:
             self._hide()
             return
-        hit = index.hit(event.x, event.y, self._radius)
+        hit = state.pick[ax](event.xdata, event.ydata) if ax in state.pick else None
+        if hit is None:
+            hit = index.hit(event.x, event.y, self._radius)
         if hit is None:
             self._hide()
             return
@@ -692,8 +699,10 @@ class CurveHoverManager:
             return          # same sample: nothing to repaint
 
         from chipify.uikit.services.transient_loader import pad_run_id
+        worth = state.value_text.get(line)
         text = "\n".join(curve_tooltip_lines(
-            run_id, signal, x_axis_label(ax), x_value, y_value,
+            run_id, signal, x_axis_label(ax), x_value,
+            y_value if worth is None else worth(x_value),
             self._details.get(pad_run_id(run_id)),
         ))
         # Saving a background runs a draw, so do it before the highlight and

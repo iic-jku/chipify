@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
@@ -860,8 +861,9 @@ class DatasheetEditorTab(QWidget):
         self._window.set_status("Datasheet saved.", "#2ecc71")
         return True
 
-    def set_signal(self, testbench: str, kind: str, net: str, on: bool) -> bool:
-        """Add or remove *net* in the signals *testbench* captures.
+    def set_signals(self, testbench: str, kind: str, nets: Sequence[str],
+                    on: bool) -> bool:
+        """Add or remove *nets* in the signals *testbench* captures.
 
         The change stays unsaved, like a typed one; Run saves it. In Raw view
         the text is written anew from the data, as :meth:`set_document_key`
@@ -879,7 +881,9 @@ class DatasheetEditorTab(QWidget):
             self.current_yaml_data = data if isinstance(data, dict) else {}
         else:
             self._sync_to_state()
-        if not _probe.set_signal(self.current_yaml_data, testbench, kind, net, on):
+        # A list, not a generator: any() would stop at the first change.
+        if not any([_probe.set_signal(self.current_yaml_data, testbench, kind, net, on)
+                    for net in nets]):
             return False
         if raw:
             self.raw_editor.setPlainText(self._dump())

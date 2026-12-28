@@ -13,7 +13,7 @@ not render faster, so the work is spread instead:
 2. Each event-loop turn adds curves for about :data:`BUDGET_MS`, renders just
    those onto the canvas buffer (``Axes.draw_artist``) and ``blit``\\ s the
    result, so the window stays responsive and the plot fills in.
-3. The legend and the spines are drawn again on top (a full draw puts them
+3. The legend, a stacked plot's value texts and the spines are drawn again on top (a full draw puts them
    above the curves), and the curve hover adopts the finished buffer as its
    blit background.
 
@@ -64,7 +64,7 @@ class SlicedOverlayDraw(QObject):
     def start(self) -> None:
         painter = self._painter
         painter.setup(fixed_limits=True)
-        painter.fig.tight_layout()
+        painter.layout()
         self._running = True
         # Layout and the first render in separate turns: together they took
         # about 90 ms on a large window.
@@ -114,7 +114,8 @@ class SlicedOverlayDraw(QObject):
             for ax in painter.axes.values():
                 for spine in ax.spines.values():
                     ax.draw_artist(spine)
-            legend.axes.draw_artist(legend)
+            for artist in painter.on_top or [legend]:
+                artist.axes.draw_artist(artist)
             self._canvas.blit(painter.fig.bbox)
         except Exception:  # noqa: BLE001
             log.debug("Could not blit the legend; drawing in one go.", exc_info=True)

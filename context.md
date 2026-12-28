@@ -26,6 +26,7 @@
 | `spectrum.py` | `amplitude_spectrum()` — the one FFT, behind the Plots tab's Spectrum view, the dashboard cell and `type: spectrum` report plots. Headless. |
 | `overlay_style.py` | `OverlayStyle` — the waveform overlays' colour / line-style / legend policy, shared by the figures and their TeX export. Headless. |
 | `overlay_data.py` | The waveform overlays' data: CSV reader, shared cache, `load_overlay()` → `OverlayData` (curves after equations / FFT / Bode, limits). Read by the figures, the TeX export, reports and the plugin context. Headless, thread-safe. |
+| `buses.py` | Buses among the captured signals: found by name, `buses:` settings, automatic format, decoding, value texts. Headless, no matplotlib. |
 | `plot_data.py` | What the yield matrix, correlation heatmap, tornado and fail breakdown show, computed once for the figure and the TeX. Headless. |
 | `bode.py` | `continuous_phase()` — the unwrapped Bode phase, drawn by the figure and the TeX export. Headless. |
 | `reports.py` | Vocabulary for the datasheet's `reports:` block: `PlotSpec` / `ReportsConfig` and the `PLOT_TYPES` registry. |
@@ -95,6 +96,8 @@ Plugins: the Qt GUI loads `QtTabPlugin`s; legacy Tk `TabPlugin`s are detected an
 | `test_xschem.py` | xschem netlisting (missing symbols), the preview's SVG export, netlist and hierarchy tree |
 | `test_schematic_preview.py` / `test_schematic_tab.py` | Schematic tab: testbench list, tree cache, when xschem runs, messages, picture and tree, picking, capturing and plotting nets |
 | `test_net_probe.py` | Net picking without Qt: hit test, analyses of a testbench, spellings of a signal, CSV columns |
+| `test_buses.py` | Bus names, settings, decoding, automatic format, value texts |
+| `test_bus_display.py` | Stacked plots: lanes, PNG/SVG/TeX, hover, reports, the bus menu, the same choice in every view |
 | `test_complete_deck.py` | The `save` lines chipify adds, quoted bus bits, the `.raw` lookup of node voltages |
 
 ---
@@ -318,6 +321,17 @@ A declared analysis (`transient/dc/ac_signals`) that produced no waveform CSV is
 *   Above 200 curves the overlay legend is placed upper right: `loc="best"` tests every vertex of every curve on each draw.
 *   `gui_qt.app.main` calls `gc.freeze()` after building the window: a full collection walked every module's objects again and took up to 170 ms once a large overlay's artists existed. Do not `gc.unfreeze()` anywhere: it would undo this for the whole process.
 *   Hidden views do not redraw: the tabs and the dashboard mark themselves stale on `data_changed` when their window is shown but they are not (`helpers.hidden_in_shown_window`; a never-shown window still draws at once, which the offscreen tests rely on) and redraw on show. The dashboard's live updates go through the live-plot `Throttle` and skip waveform cells, as the Plots tab does.
+
+### Buses and stacked waveform plots (`buses.py`, `overlay_data._stack`, `OverlayPainter._setup_stacked`)
+*   A plot is stacked when `load_overlay` gets `groups` (`buses.SignalGroup`, plain values, so the worker never needs the results frame). It then fills `OverlayData.lanes`; a `Curve`'s `pane` names its lane. Without `groups` nothing changes for an overlay. The figure and the TeX read the same lanes, texts and limits.
+*   **Every surface selects through `transient_loader.waveform_selection`**: names (which may be buses) → signals, groups, or the message when a threshold cannot be computed. Do not resolve buses in a tab.
+*   **Bits that switch between the same two time points are one change.** Interpolating each bit's own crossing gave values that never existed, a few picoseconds long.
+*   **The automatic format weighs time, not points**, because a simulator puts most points on edges. Levels alone do not separate a code from a comparator bank (both sit at the supplies); a bank is recognised because it fills up from bit 0 (`BusStats`). It is decided once for all loaded runs.
+*   A bus with a missing bit is no bus: its value would be wrong. Currents and xschem's automatic names (`net1`) never are.
+*   **Lanes share one x axis and one grid axes behind them.** Complete axes per lane took four times as long to redraw, and every zoom step redraws. The value texts are one artist (`_ValueTexts`) that places at most `MAX_TEXTS` while drawing, so they follow zoom, resize and export resolution.
+*   The hover reads `OverlayPainter.value_text` and `pick` in the digital block, where a curve's height is not its value.
+*   A bus setting is saved at once through `MainWindow.set_bus` → `set_document_key` → `reapply_equations`, like an equation, because plots and reports read the file. It is refused while a simulation runs (`show_results` would end its state) and when the loaded run's datasheet is not the one in the editor.
+*   In TeX, column names must not contain a lane's name: the `]` of `out[3:0]` ends a pgfplots option.
 
 ### Advanced plots: one computation for figure and TeX (`plot_data.py`, `export_latex.generate_adv_latex_export`)
 *   The yield matrix, correlation heatmap, tornado and fail breakdown compute their numbers in `plot_data` (headless); `draw_adv_plot` and the TeX generators both read it, over the same rows (`data_loader.plot_rows` with `plot_data.adv_plot_columns`). `generate_adv_latex_export(mode, …)` is the one TeX entry point for the Analytics tab, the dashboard cell and `report_service._render_advanced`; `export_latex.adv_latex_available(mode)` is the one "has TeX?" answer, and a test keeps `PLOT_TYPES.supports_latex` equal to it.

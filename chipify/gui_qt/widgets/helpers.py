@@ -60,6 +60,16 @@ def compact_combo(combo: QComboBox, length: int = 10) -> QComboBox:
     return combo
 
 
+def layout_combo(length: int = 8) -> QComboBox:
+    """The Overlay/Stacked choice of a waveform surface, as item data."""
+    from chipify.uikit.services import transient_loader as _tl
+    combo = QComboBox()
+    for label, value in _tl.LAYOUT_LABELS.items():
+        combo.addItem(label, value)
+    combo.setToolTip(_tl.LAYOUT_TIP)
+    return compact_combo(combo, length=length)
+
+
 def elide_horizontally(widget: QWidget) -> QWidget:
     """Let *widget* shrink/clip horizontally instead of forcing layout width."""
     policy = widget.sizePolicy()
