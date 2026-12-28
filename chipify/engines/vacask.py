@@ -458,9 +458,11 @@ class VacaskSimulator(BaseSimulator):
         temp_log_file = workdir / "sim.log"
         temp_raw_file: Path | None = None  # resolved post-run by scanning workdir
 
-        # Make staged files (osdi, libs, models) visible inside the workdir.
+        # Make staged files (osdi, libs, models) visible inside the workdir, but
+        # no .raw: an ngspice worker's rawfile, or one a testbench wrote, would
+        # be taken for this run's output below.
         for src in fast_tmp.iterdir():
-            if src.name == workdir.name:
+            if src.name == workdir.name or src.suffix == ".raw":
                 continue
             if not (src.is_file() or src.is_symlink()):
                 continue

@@ -174,6 +174,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to replace the first new parameter.
 
 ### Fixed
+- A simulation run as root, as in a CI container, deleted `/dev/null` when the
+  testbench's `.control` block did not end with `quit` (GitHub issue #4):
+  ngspice ran with `-r /dev/null`, and after such a deck it deletes the `-r`
+  path if nothing was written to it, which always looks true for `/dev/null`.
+  Every later `> /dev/null` then wrote into a regular file. The rawfile is now
+  `sim_<pid>.raw` in `FAST_TMP`, next to the deck and the log, and the run
+  removes it.
+- A VACASK run took another `.raw` file in the scratch folder for its own
+  output if that name sorted first, for example one that an ngspice testbench
+  of the same project had written with `write`. It now reads only what its own
+  run wrote.
 - A captured node voltage that the testbench's own `save` lines leave out made
   the run fail with `CAPTURE_ERROR`. chipify now adds the missing `save` to the
   netlist it simulates (ngspice and VACASK; the `.sch` stays as it is). A

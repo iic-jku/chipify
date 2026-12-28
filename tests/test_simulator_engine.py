@@ -722,3 +722,87 @@ def test_staged_copy_is_stale(tmp_path) -> None:
     src.write_text("v2 edited", encoding="utf-8")
     os.utime(str(src), (os.path.getmtime(str(dest)) + 5,) * 2)
     assert simulator._staged_copy_is_stale(str(src), str(dest))
+
+
+def test_ngspice_rawfile_is_its_own_file_not_devnull(monkeypatch, tmp_path) -> None:
+    # After a deck that does not `quit`, ngspice deletes the -r path if nothing
+    # was written to it, which always looks true for /dev/null: -r /dev/null
+    # deleted it when chipify ran as root, as in a CI container.
+    from chipify import settings
+    from chipify.engines import ngspice as ng_mod
+
+    monkeypatch.setattr(settings, "FAST_TMP", str(tmp_path))
+    monkeypatch.setattr(ng_mod, "console_ngspice", lambda: "ngspice")
+    calls = []
+
+    class _FakeProcess:
+        returncode = 0
+
+        def __init__(self, args, **_kwargs) -> None:
+            calls.append(args)
+            raw = args[args.index("-r") + 1]
+            open(raw, "w").close()
+            _kwargs["stdout"].write("MY_DATA:1.0\n")
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(ng_mod.subprocess, "Popen", _FakeProcess)
+
+    line, err = ng_mod.NgspiceSimulator().run("* deck\n.end\n")
+
+    assert (line, err) == ("MY_DATA:1.0", None)
+    raw = calls[0][calls[0].index("-r") + 1]
+    assert raw != os.devnull
+    assert os.path.dirname(raw) == str(tmp_path)
+    assert not os.path.exists(raw)
+
+
+def test_ngspice_result_survives_a_rawfile_that_cannot_be_deleted(
+        tmp_path, monkeypatch) -> None:
+    """On Windows another program can hold the file open. The error came out of
+    run()'s `finally` and replaced the finished result."""
+    from chipify import settings
+    from chipify.engines import ngspice as ng_mod
+
+    def locked(self, missing_ok=False):
+        raise PermissionError(13, "used by another process", str(self))
+
+    monkeypatch.setattr(settings, "FAST_TMP", str(tmp_path))
+    monkeypatch.setattr(ng_mod.subprocess, "Popen", _fake_ngspice("MY_DATA: 1\n", 0))
+    with monkeypatch.context() as patch:
+        patch.setattr(ng_mod.Path, "unlink", locked)
+        result = ng_mod.NgspiceSimulator().run("* deck\n")
+    assert result == ("MY_DATA: 1", None)
+
+
+def test_vacask_reads_its_own_raw_not_one_from_the_scratch_folder(
+        tmp_path, monkeypatch) -> None:
+    """The scratch folder's files are linked into the run's own folder, where an
+    ngspice worker's sim_1.raw sorts before VACASK's tran1.raw."""
+    vc_mod = pytest.importorskip("chipify.engines.vacask")
+    from chipify import settings
+
+    def write_raw(path, out: float) -> None:
+        _write_ascii_raw(path, flags="real", n_points=1,
+                         varlines=["\t0\ttime\ttime", "\t1\tout\tvoltage"],
+                         values=f" 0\t0.0\n\t{out}\n")
+
+    def vacask(cmd, **kw):
+        write_raw(kw["cwd"] / "tran1.raw", 2.0)
+        return _fake_ngspice("", 0)(cmd, **kw)
+
+    monkeypatch.setattr(settings, "FAST_TMP", str(tmp_path / "fast"))
+    monkeypatch.setattr(settings, "OUT_DIR", str(tmp_path / "out"))
+    (tmp_path / "fast").mkdir()
+    write_raw(tmp_path / "fast" / "sim_1.raw", 1.0)
+    monkeypatch.setattr(vc_mod.subprocess, "Popen", vacask)
+    assert vc_mod.VacaskSimulator().run("analysis tran1 tran\n",
+                                        test=_make_test("tb", ["out"])) == (
+        "MY_DATA: 2.0", None)
