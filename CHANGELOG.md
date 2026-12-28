@@ -21,6 +21,100 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when the tab is shown, on a worker thread; an imported netlist
   (`source: netlist`), a missing xschem or a PySide6 without QtSvg gets a
   message instead of a picture.
+- **Click a net in the Schematic tab to capture and plot it.** Pointing at a
+  wire, pin or label highlights the whole net and shows its name in the
+  simulation (`v(x1.tail)`); a click selects it, also on the other sheets.
+  *Capture* adds it to the testbench's captured signals and *Stop capturing*
+  removes it; the next run records it. A net the loaded run recorded is
+  plotted in a panel below the schematic, over the selected runs, grouped and
+  exported as in the Plots tab; Ctrl+click compares several nets. The names
+  come from xschem's connectivity, so unnamed nets, ports, buses and array
+  instances work too. Nets of schematics that are not simulated cannot be
+  picked.
+- **Buses in the waveform plots.** Signals whose names differ only in
+  consecutive numbers (`out3` … `out0`, `d[7]` … `d[0]`, `d<1>`, `d<0>`) are
+  one entry of the signal list, `out[3:0]`, which opens to its bits. The new
+  *Layout: Stacked* of the Plots tab, the dashboard and the Schematic tab's
+  panel draws transient and DC sweep plots with one lane per analog signal or
+  bus over a shared axis, and digital buses as rows of boxes with their value
+  (hex, unsigned, signed or binary) below them. With more than eight runs a
+  digital bus becomes a lane with its value as a staircase per run. The format
+  is chosen from the waveforms: a bus between its levels for much of the time,
+  or the outputs of a comparator bank, is drawn as waveforms in one lane. A
+  right-click on a signal changes the format, the threshold and the bit order;
+  the choice is saved in the datasheet's new `buses:` block. Reports take
+  `layout: stacked` and bus names in `signals:`; PNG, SVG and TeX export
+  include the lanes and values. *Overlay* stays the default.
+- **A whole bus in the Schematic tab**: a click on a bus also offers
+  *All N bits*, which captures and plots them together.
+- **The Datasheet Editor has a tab bar**: *Sweep Parameters*, *Testbenches*,
+  *Equations* and *Reports*, instead of three columns side by side and a
+  Reports dialog. Each part gets the full width, so no field is cut off.
+- **Design parameters and yield per design point.** A sweep parameter is a
+  *condition* (temperature, supply, corner, seed: what every design has to
+  survive) or a *design parameter* (a device's W or L: what picks the
+  design), `role: design` in the datasheet. Every combination of the design
+  parameters' values is one design point. The Measurements tab lists them
+  with their runs, yield, smallest Cpk and status, marks the best one (highest
+  yield, then highest Cpk), and its *Design point* selector shows the results
+  of one point in every table below. The PDF and Markdown reports get the
+  same table, and the PDF cover names the design parameters. The overall
+  yield and `--strict` still pool every run.
+- **Sweep ranges without typing a range DSL.** Each parameter row has a type:
+  *List* (one field per value, no quotes for text), *Step* (from, to, step,
+  the end value included), *Linear* or *Logarithmic* (from, to, number of
+  points; the logarithmic bounds are values, not exponents). The row shows how
+  many values it sweeps and from what to what, flags a field that holds no
+  number and states what is wrong with the range; a line below the rows shows
+  the number of cases. The datasheet gets a mapping form for this,
+  `vdd: {from: 1.62, to: 1.98, step: 0.18}`,
+  `fin: {from: 1.0e3, to: 1.0e6, points: 4, scale: log}`,
+  `W: {role: design, values: [1.0e-6, 2.0e-6]}`. Lists, scalars and
+  `range`/`linspace`/`logspace` strings stay valid; the editor leaves a
+  parameter as it was written until it is edited.
+- **Aliases for testbench results.** A measurement may carry `alias:` and a
+  captured signal may be written `{signal: v(in), alias: vin}`: the simulator
+  is still asked for the testbench's name, and chipify uses the alias
+  everywhere else (result columns, specs, equations, plots, reports, waveform
+  CSV columns). Two testbenches that measure a value of the same name can now
+  run in one datasheet when one of them gets an alias.
+- **Captured signals are a list** in the Testbenches tab, like the
+  measurements: one row per signal with its analysis (Transient, DC Sweep,
+  AC / Bode, Noise), its name and an optional alias, and *+ Add Signal*.
+- **Waveform plots load without freezing the window.** The Plots tab and a
+  dashboard *Plots* cell read the per-run CSVs on a worker thread and draw the
+  curves in batches, so the GUI keeps responding while a large overlay loads
+  (measured on the development machine: the window stopped answering for
+  10 to 40 s while 500 runs loaded; now the longest event-loop pause is
+  about 0.1 s on an idle machine, and a 900-run, 1800-curve overlay is
+  complete in under 3 s). The previous plot stays up until the new data is
+  there, the tab shows "Loading n / N files…" with a *Cancel* button, and
+  changing only the grouping redraws from the data already loaded.
+  *Refresh* reads the files again.
+- **Faster waveform reading.** The CSVs are parsed with a lean reader (about
+  3.5 times faster than before for the short files a sweep writes) and kept
+  in a cache that the Plots tab, the dashboard, the TeX export and the plugin
+  context share; a rewritten file is read again.
+- **TeX export for every plot.** The corner yield matrix, the correlation
+  heatmap, the sensitivity tornado, the fail breakdown (a plain TikZ pie, no
+  extra package), the spectrum and the QQ, ECDF and Yield-vs-Spec plots now
+  export pgfplots `.tex` plus `.csv` from the Analytics tab, the Plots tab,
+  the dashboard cell and `latex` in `reports:`. Each file is built from the
+  same computation as the figure. The distribution plots need
+  `\usepgfplotslibrary{groupplots}`, like the Bode plot.
+- **Grouping for the tornado and the distribution plots.** *Group by* in the
+  Analytics tab and the dashboard cell, and `group:` in `reports:`: the
+  tornado draws one bar per group value for each parameter (the grouping
+  parameter itself is left out), the ECDF and Yield-vs-Spec plots one curve
+  per group (the ECDF legend with each group's yield), the QQ plot one point
+  set and fit per group.
+- **Report types `qq`, `ecdf` and `yield_vs_spec`** for the distribution
+  plots, with optional `param` (one measurement; without it every
+  measurement as a panel grid) and `group`.
+- The dashboard's *Plots* cell has the FFT window selector of the Plots tab
+  for its spectrum, saved with the dashboard.
+- Plot plugins can declare `supports_group` (the host passes `group=`) and
+  `supports_latex` with an `export_latex()` method (see PLUGINS.md).
 - The Datasheet Editor's **New…** dialog can start from an existing datasheet
   instead of the blank template ("Start from"). The new file is a copy of the
   saved datasheet with its comments, equations, reports block and
@@ -35,8 +129,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   -6 dB at its frequency, over a log frequency axis like the Bode plot's; the
   DC level is removed first and not drawn. SPICE time steps are uneven, so the
   waveform is resampled onto an even grid first; for a clean spectrum, bound
-  the step and skip the settling in the testbench's `.tran`. There is no
-  LaTeX export for it yet, and the dashboard cell always uses the Hann window.
+  the step and skip the settling in the testbench's `.tran`.
 - **Grouping in the scatter plot**: a *Group* selector in the Analytics tab and
   in the dashboard's scatter cell, and `group:` on a `type: scatter` plot in
   `reports:`. The points are coloured by the value of a swept parameter
@@ -63,12 +156,61 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   power gain, which are stored as their square roots, so the CSVs of both
   engines are in V/√Hz. The Datasheet Editor has a *Noise* row per testbench.
 
+### Changed
+- Above 200 curves an overlay's legend sits in the upper right instead of
+  the "best" place: matplotlib's search for it tested every vertex of every
+  curve on each draw (0.7 s at 1800 curves).
+- The waveform values in an overlay's TeX CSV can differ from before in the
+  last digit: the new reader parses exactly, pandas' default parser did not.
+- The time unit of a transient overlay is chosen from all runs, not from the
+  first file's.
+- The Reports dialog offers only swept inputs for a `corner_yield` plot's
+  `x` and `y`, not every column.
+- The Reports dialog is the Datasheet Editor's *Reports* tab. Its edits are
+  part of the datasheet like those of the other tabs: *Save Datasheet* writes
+  them, the unsaved-changes prompt and the save before a run include them.
+  *Generate now* saves the datasheet first.
+- *+ Add Parameter* picks a free name (`new_param_1`, …); a second click used
+  to replace the first new parameter.
+
 ### Fixed
 - A simulation run as root, as in a CI container, deleted `/dev/null`
   (GitHub issue #4): ngspice ran with `-r /dev/null` and deletes the `-r`
   path before it writes, so every later `> /dev/null` wrote into a regular
   file. The rawfile is now `sim_<pid>.raw` in `FAST_TMP`, next to the deck
   and the log, and the run removes it.
+- A captured node voltage that the testbench's own `save` lines leave out made
+  the run fail with `CAPTURE_ERROR`. chipify now adds the missing `save` to the
+  netlist it simulates (ngspice and VACASK; the `.sch` stays as it is). A
+  testbench without a `save`, or with `save all`, is simulated unchanged.
+- Bus bits such as `v(d[3])` and `v(d<1>)` can be captured with ngspice, which
+  needs their names in quotes, and `v(x1.tail)` with VACASK, which calls the
+  node `x1:tail`.
+- *Generate Reports* rendered the `reports:` block the datasheet had when the
+  run was loaded, so a block edited and saved since then (also through the
+  Reports dialog's *Generate now*) was ignored. It reads the block from the
+  results' datasheet now.
+- The Measurements tab's *Simulation Errors* table was never cleared: every
+  refresh, one per live chunk during a run, appended the same errors again.
+- A waveform overlay drew at most 500 runs: "First N" with N = 1200 (or a
+  report's `runs: first:1200`) silently drew the first 500. Every selected run
+  is drawn now.
+- The TeX export of a histogram had no spec-limit lines; it now draws the
+  figure's dashed red *Min Spec* / *Max Spec* lines with their legend entries.
+- The TeX export of an ungrouped transient, DC sweep, Bode or noise overlay
+  drew failing runs in the run colour; it now draws them red with a "Failing
+  run" legend entry, as the figure does.
+- Every view redrew on every data change, hidden tabs and a closed dashboard
+  included (the Plots tab re-read its CSVs each time), and the dashboard
+  redrew every cell on every live simulation chunk. Hidden views now redraw
+  when they are shown, and live chunks update the dashboard at most once per
+  live-plot interval and leave its waveform cells alone, as the Plots tab
+  does.
+- The tornado correlated a text sweep parameter (a corner) with the wrong
+  rows when some rows had been left out (an errored testbench): the factor
+  codes were paired by position, not by row.
+- TeX exports stopped pdflatex on `σ` (the QQ plot's axis label); `σ`, `μ`,
+  `µ`, `²`, `√` and `—` in titles and labels are now written as TeX.
 - The Multi-plot dashboard's *Signal* selector listed the transient signals
   in every waveform view, so a DC sweep or Bode cell could only draw "All
   Signals". It now lists the selected view's signals, as the Plots tab does.

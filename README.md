@@ -42,13 +42,15 @@ a plugin system for custom plots, reports, and expressions.
 
 - **Parallel sweeps** — multiprocessing pool runs Monte-Carlo / corner cases across all cores.
 - **Datasheet-driven** — describe parameters, tests, and pass/fail specs in a single YAML file.
-- **Range DSL** — `range`, `linspace`, and `logspace` parameter sweeps (safely parsed, no `eval`).
+- **Sweep ranges** — lists, `from`/`to`/`step` and `from`/`to`/`points` (linear or logarithmic) ranges picked by type in the GUI, plus the `range`, `linspace` and `logspace` DSL (safely parsed, no `eval`).
+- **Design parameters** — mark device dimensions such as W or L as design parameters and get the yield of every design point.
 - **Yield & statistics** — pass/fail yield, histograms with distribution fits, corner yield matrices.
 - **Safe custom expressions** — derive new metrics with a sandboxed evaluator (no arbitrary code execution).
 - **Reports** — export to PDF, Markdown, and LaTeX; PNG/SVG plot exporters.
 - **Pluggable** — add your own plots, reports, expressions, and exporters (see [PLUGINS.md](PLUGINS.md)).
+- **Buses in waveform plots** — stacked lanes over a shared time axis, digital buses as hex, decimal or binary values.
 - **Multi Plot Dashboard** - arrange a selection of plots on a second window.
-- **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic.
+- **Schematic preview** — the *Schematic* tab shows each testbench as xschem draws it, with a tree to open every sub-schematic. Click a net to capture it, and to plot it once a run has recorded it.
 
 ![Multi Plot Dashboard](./doc/images/multi-plot.png)
 
@@ -237,6 +239,62 @@ absolute or relative path, e.g.:
 
 Any key that is missing or blank falls back to its default. Paths are resolved
 when Chipify starts, so changes take effect on the next launch.
+
+### Sweep parameters, design parameters and result names
+
+The Datasheet Editor's *Sweep Parameters* tab writes these for you; in the
+YAML a parameter is a list, a single value, a range-DSL string, or a mapping:
+
+```yaml
+parameters:
+  temp: [-40, 27, 125]                                   # list
+  seed: range(100)                                       # range DSL
+  vdd:  {from: 1.62, to: 1.98, step: 0.18}               # step, end value included
+  fin:  {from: 1.0e3, to: 1.0e6, points: 4, scale: log}  # points: lin (default) or log
+  W_M1: {role: design, from: 1.0e-6, to: 5.0e-6, step: 1.0e-6}
+  L_M1: {role: design, values: [0.5e-6, 1.0e-6]}
+```
+
+`role: design` marks a design parameter (a device's W or L) as opposed to a
+condition (temperature, supply, corner, seed, the default). Every combination
+of the design parameters' values is a design point: the Measurements tab, the
+PDF and the Markdown report show the yield of each, over all conditions.
+
+A testbench result can get its own name in chipify with `alias:`; the
+simulator is still asked for the testbench's name:
+
+```yaml
+tests:
+  tb_amp:
+    gain: {min: 40, alias: gain_ol}                       # column, specs, plots: gain_ol
+    transient_signals: [v(out), {signal: v(in), alias: vin}]
+```
+
+### Buses in waveform plots
+
+Captured signals whose names differ only in consecutive numbers, such as
+`v(out3)` to `v(out0)`, are shown as one bus, `out[3:0]`. Choose *Layout:
+Stacked* in the Plots tab to get one lane per signal and the bus as a row of
+values. Chipify picks the format and the threshold (half of the highest level)
+from the waveforms; a right-click on the bus in the signal list changes them
+and writes an optional block to the datasheet:
+
+```yaml
+buses:
+  out:  {format: unsigned, threshold: VDD/2}   # volts or an expression of the parameters
+  x1.b: {format: analog}                       # all bits as waveforms in one lane
+  d:    {format: binary, reverse: true}        # d0 is the most significant bit
+```
+
+The formats are `auto`, `hex`, `unsigned`, `signed`, `binary`, `analog`,
+`bits` (one lane per bit) and `logic` (one digital row per bit). A single
+signal takes `analog` or `logic`. A report plot is stacked with `layout`:
+
+```yaml
+reports:
+  plots:
+    - {type: transient, signals: [v(in), 'out[3:0]'], layout: stacked}
+```
 
 ### Importing SPICE netlists (skip schematic entry)
 

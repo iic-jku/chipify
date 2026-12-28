@@ -354,6 +354,93 @@ _RE_SCH_PATH = re.compile(r"^\*\*\s*sch_path:\s*(.+?)\s*$", re.MULTILINE)
 SVG_CANVAS = (40000, 28000)
 
 
+#: Space around the drawing, as a share of its longer side.
+_SVG_MARGIN = 0.015
+
+#: The part of a schematic a picture shows: x1, y1, x2, y2 in xschem's units.
+Area = tuple[float, float, float, float]
+
+#: Prints the picture of an explicit area and writes that area to a file, so
+#: wires can be found in the picture. A script for xschem lives in a proc: its
+#: own scripts share the global variables and overwrote one named ``path``.
+_SVG_TCL = r"""
+proc chipify_svg {svg area width height margin} {
+  lassign [xschem get bbox] x1 y1 x2 y2
+  if {![string is double -strict $y2] || $x2 <= $x1 || $y2 <= $y1} {
+    xschem print svg $svg $width $height
+    return
+  }
+  set m [expr {$margin * max($x2 - $x1, $y2 - $y1)}]
+  set a [list [expr {$x1 - $m}] [expr {$y1 - $m}] [expr {$x2 + $m}] [expr {$y2 + $m}]]
+  xschem print svg $svg $width $height {*}$a
+  set f [open $area w]; puts $f $a; close $f
+}
+"""
+
+#: Opens the sheet at an instance path below the loaded testbench and lists the
+#: simulator's name of the net on every wire, pin and label with its position.
+#: An array instance (``x1[2..0]``) is one instance here and several in the
+#: netlist (``x12``, ``x11``, ``x10``): ``descend n`` opens the n-th.
+_NETS_TCL = r"""
+proc chipify_descend {inst} {
+  set before [xschem get currsch]
+  for {set i 0} {$i < [xschem get instances]} {incr i} {
+    set name [xschem getprop instance $i name]
+    set nth 0
+    if {![string equal -nocase $name $inst]} {
+      if {![regexp {[\[,*]} $name]} continue
+      set all [split [lindex [xschem expandlabel $name] 0] ,]
+      set nth [expr {[lsearch -exact -nocase $all $inst] + 1}]
+      if {$nth == 0} continue
+    }
+    xschem unselect_all
+    xschem select instance $i
+    if {$nth} {xschem descend $nth} else {xschem descend}
+    break
+  }
+  if {[xschem get currsch] == $before} {error "cannot open instance $inst"}
+}
+proc chipify_net {label} {
+  upvar 1 known known
+  if {![info exists known($label)]} {set known($label) [xschem resolved_net $label]}
+  return $known($label)
+}
+proc chipify_nets {out path} {
+  set f [open $out w]
+  fconfigure $f -encoding utf-8
+  if {[catch {
+    foreach inst $path {chipify_descend $inst}
+    xschem unselect_all
+    xschem rebuild_connectivity
+    puts $f "SHEET\t[xschem get schname]"
+    for {set i 0} {$i < [xschem get wires]} {incr i} {
+      puts $f "W\t[chipify_net [xschem getprop wire $i lab]]\t[xschem wire_coord $i]"
+    }
+    for {set i 0} {$i < [xschem get instances]} {incr i} {
+      set type [xschem getprop instance $i cell::type]
+      foreach pin [xschem instance_pins $i] {
+        set net [chipify_net [xschem instance_net $i $pin]]
+        puts $f "P\t$net\t[lrange [xschem instance_pin_coord $i name $pin] 1 2]"
+        if {$type in {label ipin opin iopin}} {
+          puts $f "L\t$net\t[xschem instance_bbox $i]"
+        }
+      }
+    }
+    puts $f "END"
+  } message]} {puts $f "ERROR\t$message"}
+  close $f
+}
+"""
+
+
+def _tcl_script(folder: Path, name: str, text: str) -> str:
+    """Write *text* to *folder* and return the Tcl command that runs it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / name
+    script.write_text(text, encoding="utf-8")
+    return f"source {{{script.as_posix()}}}"
+
+
 def _never() -> bool:
     return False
 
@@ -390,14 +477,17 @@ def export_svg(
     dark: bool = True,
     timeout_sec: float = XSCHEM_DEFAULT_TIMEOUT_SEC,
     should_stop: Callable[[], bool] | None = None,
-) -> None:
+) -> Area | None:
     """Export *sch* as xschem draws it into *out_svg*, fitted to the picture.
+
+    Returns the area the picture shows, which :func:`sheet_nets` needs to place
+    a wire on it; None for a sheet without an extent.
 
     Never ``--svg --plotfile``: headless (``-x``) xschem has no window to zoom
     to fit, exports its default 1000×700 view at the origin, and a schematic,
     whose objects sit at negative coordinates, comes out as an empty picture
-    (xschem 3.4.8RC, rc 0, no message). ``xschem print svg <file> <w> <h>``
-    fits the whole schematic into :data:`SVG_CANVAS`. ``dark_colorscheme`` set
+    (xschem 3.4.8RC, rc 0, no message). ``xschem print svg <file> <w> <h>
+    <x1> <y1> <x2> <y2>`` draws that area into :data:`SVG_CANVAS`. ``dark_colorscheme`` set
     through ``--tcl`` (which runs after the xschemrc) picks xschem's black or
     white background, so the picture can follow chipify's theme.
     """
@@ -409,11 +499,15 @@ def export_svg(
     out_svg.parent.mkdir(parents=True, exist_ok=True)
     # Removed first, so a file that exists afterwards was written by this call.
     out_svg.unlink(missing_ok=True)
+    area_file = out_svg.with_suffix(".area")
+    area_file.unlink(missing_ok=True)
+    script = _tcl_script(out_svg.parent, "print_svg.tcl", _SVG_TCL)
     log_path = out_svg.with_name(out_svg.stem + ".xschem.log")
     cmd = [
         "xschem", "-q", "-x",
         "--tcl", f"set dark_colorscheme {1 if dark else 0}; {conf_tcl}",
-        "--command", f"xschem print svg {{{target}}} {SVG_CANVAS[0]} {SVG_CANVAS[1]}",
+        "--command", (f"{script}; chipify_svg {{{target}}} {{{area_file.as_posix()}}} "
+                      f"{SVG_CANVAS[0]} {SVG_CANVAS[1]} {_SVG_MARGIN}"),
         str(sch),
     ]
     _, timed_out = _run_xschem_process(
@@ -435,6 +529,113 @@ def export_svg(
         log_path.unlink(missing_ok=True)
     except OSError:
         pass
+    try:
+        x1, y1, x2, y2 = map(float, area_file.read_text(encoding="utf-8").split())
+    except (OSError, ValueError):
+        return None
+    return x1, y1, x2, y2
+
+
+@dataclass(frozen=True)
+class NetShape:
+    """A wire, pin or label of a sheet and the net it is on, in the coordinates
+    of the sheet's picture (:data:`SVG_CANVAS`).
+
+    *nets* are the simulator's names as seen from the testbench (``x1.tail``),
+    several for a bus. A wire is the line from (x1, y1) to (x2, y2), a pin the
+    point (x1, y1), a label the box of its symbol and text.
+    """
+
+    kind: str               # "wire" | "pin" | "label"
+    nets: tuple[str, ...]
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+_SHAPE_KINDS = {"W": "wire", "P": "pin", "L": "label"}
+_RE_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_RE_WIRE_RECORD = re.compile(r"N((?:\s+[-+.\deE]+){4})\s*\{")
+
+
+def _first_wire(sch_text: str) -> list[str]:
+    """The coordinates of the first wire in a ``.sch`` file: xschem's wire 0,
+    for which ``wire_coord`` returns nothing (3.4.8RC)."""
+    depth = 0
+    for line in sch_text.splitlines():
+        if depth == 0:
+            m = _RE_WIRE_RECORD.match(line)
+            if m:
+                return m.group(1).split()
+        plain = re.sub(r"\\.", "", line)
+        depth = max(0, depth + plain.count("{") - plain.count("}"))
+    return []
+
+
+def sheet_nets(
+    testbench: str | os.PathLike[str],
+    path: str,
+    sch: str | os.PathLike[str],
+    area: Area,
+    out_dir: str | os.PathLike[str],
+    *,
+    timeout_sec: float = XSCHEM_DEFAULT_TIMEOUT_SEC,
+    should_stop: Callable[[], bool] | None = None,
+) -> list[NetShape]:
+    """Every wire, pin and label of the sheet at *path* below *testbench*
+    (``""`` for the testbench itself), which must be the schematic *sch*.
+    *area* is what its picture shows (:func:`export_svg`). It cannot be taken
+    here: below the top level xschem fills in some texts and measures another
+    bounding box.
+
+    The names come from xschem's connectivity (``resolved_net``), not from the
+    ``lab=`` text in the file, which can be out of date. Pins connected to
+    nothing are left out: xschem names their net, but no simulator has it.
+    """
+    testbench, sch, folder = Path(testbench), Path(sch), Path(out_dir)
+    _require_schematic(testbench)
+    conf_tcl = _private_conf_tcl(folder / "xschem_conf")
+    script = _tcl_script(folder, "sheet_nets.tcl", _NETS_TCL)
+    out = folder / "sheet_nets.txt"
+    out.unlink(missing_ok=True)
+    log_path = folder / "sheet_nets.xschem.log"
+    insts = " ".join(f"{{{p}}}" for p in path.split(".") if p)
+    cmd = ["xschem", "-q", "-x", "--tcl", conf_tcl, "--command",
+           f"{script}; chipify_nets {{{out.as_posix()}}} {{{insts}}}", str(testbench)]
+    _, timed_out = _run_xschem_process(
+        cmd, log_path, timeout_sec, should_stop or _never,
+        "Reading the nets cancelled.", poll_s=0.05)
+    rows = [line.split("\t") for line in
+            (out.read_text(encoding="utf-8", errors="replace").splitlines()
+             if out.is_file() else [])]
+    if timed_out or not rows or rows[-1][0] != "END":
+        why = ("timed out" if timed_out else
+               rows[-1][1] if rows and rows[-1][0] == "ERROR" else _read_log_tail(log_path))
+        raise RuntimeError(f"xschem could not list the nets of {sch.name}: {why}")
+    if Path(rows[0][1]).name != sch.name:
+        raise RuntimeError(
+            f"xschem opened {Path(rows[0][1]).name} instead of {sch.name} for {path}.")
+    x0, y0, x9, y9 = area
+    scale = min(SVG_CANVAS[0] / (x9 - x0), SVG_CANVAS[1] / (y9 - y0))
+    shapes: list[NetShape] = []
+    first_wire = True
+    for tag, names, coords in (r for r in rows[1:-1] if len(r) == 3):
+        numbers = _RE_NUMBER.findall(coords)
+        if tag == "W" and first_wire:
+            first_wire = False
+            if not numbers:
+                numbers = _first_wire(sch.read_text(encoding="utf-8", errors="replace"))
+        nets = tuple(dict.fromkeys(
+            n for n in names.split(",") if n and "__UNCONNECTED_PIN__" not in n))
+        if tag == "P":
+            numbers = numbers[:2] * 2
+        if nets and len(numbers) >= 4:
+            x1, y1, x2, y2 = map(float, numbers[:4])
+            shapes.append(NetShape(_SHAPE_KINDS[tag], nets,
+                                   (x1 - x0) * scale, (y1 - y0) * scale,
+                                   (x2 - x0) * scale, (y2 - y0) * scale))
+    return shapes
 
 
 def hierarchy_netlist(
@@ -530,6 +731,46 @@ def _instance_cell(tokens: list[str]) -> str | None:
             break
         positional.append(tok)
     return positional[-1] if positional else None
+
+
+class NetlistNets:
+    """Which nets an xschem SPICE netlist connects something to.
+
+    A schematic also shows nets no simulator knows, e.g. where the only device
+    is missing from the netlist, and one unknown vector costs a run its whole
+    waveform capture.
+    """
+
+    def __init__(self, netlist: str) -> None:
+        self._words: dict[str, set[str]] = {"": set()}
+        self._cells: dict[tuple[str, str], str] = {}
+        cell, control = "", False
+        for line in _logical_lines(netlist):
+            words = line.lower().split()
+            if not words or line.startswith("*"):
+                continue
+            if words[0] in (".control", ".endc"):
+                control = words[0] == ".control"
+            elif words[0] == ".subckt" and len(words) > 1:
+                cell = words[1]
+                self._words.setdefault(cell, set())
+            elif words[0] == ".ends":
+                cell = ""
+            elif not control and not words[0].startswith("."):
+                self._words[cell].update(words[1:])
+                called = _instance_cell(words) if words[0].startswith("x") else None
+                if called:
+                    self._cells[cell, words[0]] = called
+
+    def has(self, net: str) -> bool:
+        """True when a device is on *net* (``x1.tail``, seen from the top)."""
+        *path, name = net.lower().split(".")
+        cell: str | None = ""
+        for inst in path:
+            cell = self._cells.get((cell or "", inst))
+            if cell is None:
+                return False
+        return name in self._words.get(cell or "", set())
 
 
 def schematic_tree(netlist: str) -> SchematicNode | None:

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from chipify import buses as _buses
 from chipify.bode import continuous_phase
 from chipify.overlay_style import OverlayStyle
 from chipify.palette import category_color
@@ -21,117 +22,110 @@ def _safe_col(text: str) -> str:
     return cleaned or "x"
 
 
-def _collect_run_files(adir: str, run_ids: list[str]) -> list[tuple[str, str]]:
-    """Return ``[(run_id, csv_path), …]`` for the given run IDs."""
-    if not adir or not Path(adir).is_dir() or not run_ids:
-        return []
-    run_id_set = set(run_ids)
-    matched: list[tuple[str, str]] = []
-    for fname in Path(adir).glob("run_*.csv"):
-        rid = fname.name[4:].split("__", 1)[0]
-        if rid in run_id_set:
-            matched.append((rid, str(fname)))
-    matched.sort(key=lambda rf: rf[0])
-    return matched
+def _overlay(view: str, adir: str, run_ids: list[str], signals: list[str],
+             equations: list | None, data=None, window: str = ""):
+    """The overlay to export: *data* when the caller drew from it, else loaded.
 
-
-def _apply_equations(df: pd.DataFrame, equations: list | None) -> pd.DataFrame:
-    if not equations:
-        return df
-    from chipify.expression import default_evaluator
-    for eq in equations:
-        name = (eq.get("name") or "").strip()
-        expr = (eq.get("expr") or "").strip()
-        if name and expr:
-            try:
-                df = default_evaluator.evaluate_dataframe_column(df, name, expr)
-            except Exception:
-                pass
-    return df
-
-
-def _time_autoscale(x: np.ndarray) -> tuple[float, str]:
-    """Mirror PlotManager._draw_xy_overlay's time-axis autoscaling.
-
-    Returns ``(scale, unit_suffix)`` — divide-by factor not used; data is
-    multiplied by *scale* before going to the CSV, and the axis label gets
-    ``"Time ({unit_suffix})"``.
+    The figure and the file read through the same ``overlay_data`` loader, so
+    they hold the same runs, curves, time unit and Bode columns.
     """
-    t_max = float(np.nanmax(np.abs(x))) if x.size else 0.0
-    if t_max >= 1.0:
-        return 1.0, "s"
-    if t_max >= 1e-3:
-        return 1e3, "ms"
-    if t_max >= 1e-6:
-        return 1e6, r"\textmu s"
-    return 1e9, "ns"
+    if data is not None:
+        return data
+    from chipify import overlay_data
+    return overlay_data.load_overlay(view, adir, run_ids, signals,
+                                     equations=equations, window=window)
 
 
-def _build_xy_table(
-    run_files: list[tuple[str, str]],
-    signals: list[str],
-    x_col: str,
-    *,
-    y_columns_for_signal,
-    equations: list | None = None,
-) -> tuple[pd.DataFrame, list[tuple[str, str, str, str]], dict[str, str]]:
+#: Data points above which an overlay's .tex says to compile with lualatex.
+#: pdflatex's fixed main memory (5,000,000 words in TeX Live) held a 16,000
+#: point overlay and failed on 24,000 (a three-run, 8000-sample transient);
+#: lualatex allocates as needed and compiled 48,000.
+LARGE_FIGURE_POINTS = 20_000
+
+#: First line of the note written into such a .tex (see :func:`large_figure_points`).
+_LARGE_NOTE = "% Note: this figure has"
+
+
+def _large_figure_note(table: pd.DataFrame) -> str:
+    """The .tex comment for a figure too large for pdflatex, else ``""``.
+
+    Counts plotted points, one per y value: the x columns are shared.
     """
-    Load each per-run CSV and assemble a wide LaTeX-ready DataFrame.
+    ys = [c for c in table.columns if not str(c).startswith("x_")]
+    points = int(table[ys].notna().sum().sum())
+    if points <= LARGE_FIGURE_POINTS:
+        return ""
+    return (f"{_LARGE_NOTE} {points:,} data points. pdflatex's default memory\n"
+            "% runs out at a few tens of thousands (\"TeX capacity exceeded\"):\n"
+            "% compile with lualatex, which allocates memory as needed, or select\n"
+            "% fewer runs or signals.\n")
 
-    *y_columns_for_signal(df, sig)* returns a list of ``(suffix, series)`` to
-    emit for that signal — transient/DC supply one (``("", df[sig])``), Bode
-    supplies two (``("mag", db_series), ("phase", phase_series)``).
+
+def large_figure_points(tex_path) -> int:
+    """Data points of a .tex written with the lualatex note, else 0.
+
+    For the callers that tell the user (the GUI export message, the report
+    warnings) without counting the data again.
+    """
+    try:
+        with open(tex_path, encoding="utf-8") as fh:
+            first = fh.readline()
+    except OSError:
+        return 0
+    if not first.startswith(_LARGE_NOTE):
+        return 0
+    try:
+        return int(first[len(_LARGE_NOTE):].split()[0].replace(",", ""))
+    except (ValueError, IndexError):
+        return 0
+
+
+#: ``overlay_data`` time unit -> its LaTeX spelling.
+_TEX_UNITS = {"µs": r"\textmu s"}
+
+
+def _build_xy_table(data) -> tuple[pd.DataFrame, list[tuple[str, str, str, str]],
+                                   dict[str, str]]:
+    """Assemble the curves of *data* (``OverlayData``) as one wide table.
 
     Every source file gets its own X column: transient runs have per-run
     adaptive timesteps, so plotting all runs against one shared time vector
-    would silently distort every run but the first.
+    would silently distort every run but the first. A curve whose X is not its
+    file's (the spectrum's frequencies) gets a column of its own.
 
     Returns ``(wide_df, series_keys, series_x)``:
-      series_keys – ``(run_id, base_signal, suffix, column_name)`` per curve.
-                    The base signal is the name the user picked (without
-                    mag/phase) so chipify-style colouring can group mag+phase
-                    of the same (rid, sig) under one colour.
+      series_keys – ``(run_id, base_signal, suffix, column_name)`` per curve;
+                    the suffix is the Bode pane (``mag`` / ``phase``) or ``""``.
+                    The base signal is what the user picked, so mag and phase
+                    of one (run, signal) share a colour.
       series_x    – ``{column_name: x_column_name}`` for the matching X data.
     """
     cols: dict[str, np.ndarray] = {}
     series_keys: list[tuple[str, str, str, str]] = []
     series_x: dict[str, str] = {}
+    x_names: dict[tuple[int, int], str] = {}
 
-    for rid, fpath in run_files:
-        try:
-            df = pd.read_csv(fpath)
-        except Exception:
-            continue
-        if x_col not in df.columns:
-            continue
-        df = _apply_equations(df, equations)
-
-        rid_tok = _safe_col(rid)
-        x_name = f"x_{rid_tok}"
-        n = 2
-        while x_name in cols:  # same run id can appear once per testbench
-            x_name = f"x_{rid_tok}_{n}"
+    def _unique(name: str) -> str:
+        out, n = name, 2
+        while out in cols:  # same run id can appear once per testbench
+            out = f"{name}_{n}"
             n += 1
-        cols[x_name] = df[x_col].to_numpy()
+        return out
 
-        wrote_any = False
-        for sig in signals:
-            for suffix, series in y_columns_for_signal(df, sig):
-                if series is None:
-                    continue
-                sig_tok = _safe_col(sig)
-                suffix_tok = f"_{suffix}" if suffix else ""
-                col_name = f"r_{rid_tok}_{sig_tok}{suffix_tok}"
-                n = 2
-                while col_name in cols:
-                    col_name = f"r_{rid_tok}_{sig_tok}{suffix_tok}_{n}"
-                    n += 1
-                cols[col_name] = np.asarray(series, dtype=float)
-                series_keys.append((rid, sig, suffix, col_name))
-                series_x[col_name] = x_name
-                wrote_any = True
-        if not wrote_any:
-            del cols[x_name]
+    for curve in data.curves:
+        rid_tok = _safe_col(curve.run_id)
+        xkey = (curve.source, id(curve.x))
+        if xkey not in x_names:
+            x_name = _unique(f"x_{rid_tok}")
+            x = np.asarray(curve.x, dtype=float)
+            cols[x_name] = x * data.x_scale if data.x_scale != 1.0 else x
+            x_names[xkey] = x_name
+        # A lane is named like its signal, with brackets that end a pgfplots option.
+        suffix_tok = f"_{curve.pane}" if curve.pane and not data.stacked else ""
+        col_name = _unique(f"r_{rid_tok}_{_safe_col(curve.signal)}{suffix_tok}")
+        cols[col_name] = np.asarray(curve.y, dtype=float)
+        series_keys.append((curve.run_id, curve.signal, curve.pane, col_name))
+        series_x[col_name] = x_names[xkey]
 
     if not series_keys:
         return pd.DataFrame(), [], {}
@@ -157,7 +151,7 @@ def _build_xy_table(
 _TEX_DASH = {"--": "dashed", "-.": "dashdotted", ":": "dotted"}
 
 #: Colour key role (``OverlayStyle.color_key``) -> ``\definecolor`` name prefix.
-_TEX_COLOR_PREFIX = {"group": "cfGrp", "signal": "cfSig", "run": "cfRun"}
+_TEX_COLOR_PREFIX = {"group": "cfGrp", "signal": "cfSig", "run": "cfRun", "bit": "cfBit"}
 
 
 def _rgb_tex(color) -> str:
@@ -190,6 +184,7 @@ def _chipify_curve_styles(
     run_ids: list[str],
     group_map: dict | None = None,
     group_label: str = "",
+    pass_map: dict | None = None,
 ) -> _CurveStyles:
     """Per-curve pgfplots options and legend, as the figure draws them.
 
@@ -197,9 +192,12 @@ def _chipify_curve_styles(
     the runs whose files were found. *group_map* (``run_id -> value``) and
     *group_label* group the curves exactly as ``PlotManager`` does: colour by
     group value, line style by signal, a legend entry per group value.
+    *pass_map* (``run_id -> passed``) draws failing runs red when ungrouped,
+    with a "Failing run" legend entry, as the figure does.
     """
     style = OverlayStyle(signals, run_ids, group_map=group_map,
-                         group_label=group_label, shade=_viridis)
+                         group_label=group_label, pass_map=pass_map,
+                         shade=_viridis)
     names: dict = {}
     color_defs: list[tuple[str, str]] = []
 
@@ -257,6 +255,7 @@ def _emit_color_defs(color_defs: list[tuple[str, str]]) -> str:
 def _write_overlay_tex(
     output_dir: str,
     name: str,
+    table: pd.DataFrame,
     csv_filename: str,
     series_keys: list[tuple[str, str, str, str]],
     series_x: dict[str, str],
@@ -287,6 +286,7 @@ def _write_overlay_tex(
         )
 
     plot_block = "\n".join(styles.legend_lines + addplots)
+    note = _large_figure_note(table)
     axis_lines = ""
     for axis, mode, precision in (("x", xmode, 3), ("y", ymode, 4)):
         if mode and mode != "normal":
@@ -297,7 +297,7 @@ def _write_overlay_tex(
     color_block = _emit_color_defs(styles.color_defs)
 
     tex_content = (
-        f"% {title_prefix}\n"
+        f"{note}% {title_prefix}\n"
         f"\\pgfplotstableread[col sep=comma]{{{csv_filename}}}\\datatable\n\n"
         f"{color_block}"
         "\\begin{center}\n"
@@ -329,6 +329,153 @@ def _write_overlay_tex(
 
 
 # ── Analysis-overlay LaTeX export entry points ────────────────────────────────
+# Every generator takes what the figure takes: the selection (directory, runs,
+# signals, equations, grouping, pass/fail) or the figure's own *data*
+# (``overlay_data.OverlayData``), so the file holds exactly the drawn curves.
+
+def _write_single_axis_overlay(view, out_dir, name, adir, run_ids, signals,
+                               equations, group_map, group_label, pass_map,
+                               data, window, *, xlabel, ylabel, title_prefix,
+                               empty, xmode="normal", ymode="normal"):
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    data = _overlay(view, adir, run_ids, signals, equations, data, window)
+    table, series_keys, series_x = _build_xy_table(data)
+    if table.empty or not series_keys:
+        raise ValueError(f"No {empty} data available for the current selection.")
+    if data.x_unit:
+        xlabel = f"{xlabel} ({_TEX_UNITS.get(data.x_unit, data.x_unit)})"
+
+    csv_filename = f"{name}_plot.csv"
+    csv_path = Path(out_dir) / csv_filename
+    table.to_csv(csv_path, index=False)
+    if data.stacked:
+        return csv_path, _write_stacked_tex(
+            out_dir, name, table, csv_filename, series_keys, series_x, data,
+            group_map, group_label, pass_map, xlabel=xlabel,
+            title=title_prefix.removesuffix(" Overlay"))
+    styles = _chipify_curve_styles(series_keys, data.signals, data.run_ids,
+                                   group_map, group_label, pass_map)
+    tex_path = _write_overlay_tex(
+        out_dir, name, table, csv_filename, series_keys, series_x, styles,
+        xlabel=xlabel, ylabel=ylabel, xmode=xmode, ymode=ymode,
+        title_prefix=title_prefix,
+    )
+    return csv_path, tex_path
+
+
+def _write_stacked_tex(out_dir, name, table, csv_filename, series_keys, series_x,
+                       data, group_map, group_label, pass_map, *, xlabel, title):
+    """Emit a stacked plot: a ``groupplot`` with the figure's lanes, colours and
+    value texts."""
+    # A digit in \tiny is 3.4 pt wide.
+    width, lane_cm, digit_cm = 10.0, 1.5, 0.12
+    styles = OverlayStyle.for_lanes(data, group_map=group_map, group_label=group_label,
+                                    pass_map=pass_map, shade=_viridis)
+    names: dict[tuple, str] = {}
+
+    def _color(style, key) -> str:
+        if key[0] == "fail":
+            tex = "cfFail"
+        elif key[0] == "bit":
+            # Buses of different widths shade the same bit differently.
+            tex = f"cfBit{len(style.signals)}x{key[1]}"
+        else:
+            tex = f"{_TEX_COLOR_PREFIX[key[0]]}{key[1]}"
+        names[(tex, _rgb_tex(style.resolve(key)))] = tex
+        return tex
+
+    extents = list(data.limits.values())
+    x0, x1 = min(e[0] for e in extents), max(e[1] for e in extents)
+    if x1 <= x0:
+        x0, x1 = x0 - 0.5, x1 + 0.5
+
+    def _labels(values, texts) -> str:
+        # Braces keep a comma or bracket of a name inside its label.
+        return (f"ytick={{{','.join(f'{v:g}' for v in values)}}}, "
+                f"yticklabels={{{','.join('{' + _tex_escape(t) + '}' for t in texts)}}}")
+
+    blocks: list[str] = []
+    for i, lane in enumerate(data.lanes):
+        style = styles[lane.pane]
+        opts = [f"height={lane_cm * lane.height:.2f}cm"]
+        if i == 0:
+            head = f"{title} \\textemdash{{}} {data.n_runs} run(s)"
+            if style.grouped:
+                head += f", grouped by {_tex_escape(style.group_label)}"
+            opts.append(f"title={{{head}}}")
+        if i == len(data.lanes) - 1:
+            opts.append(f"xlabel={{{xlabel}}}")
+        _x0, _x1, lo, hi = data.limits.get(lane.pane, (0.0, 1.0, 0.0, 1.0))
+        if lane.kind == "digital":
+            n = len(lane.rows)
+            opts += [f"ymin=0, ymax={n}, ytick style={{draw=none}}",
+                     _labels([n - k - 0.5 for k in range(n)], lane.rows)]
+        else:
+            pad = 0.08 * (hi - lo) or 0.1 * abs(hi) or 1.0
+            opts += [f"ymin={lo - pad:.6g}, ymax={hi + pad:.6g}",
+                     f"ylabel={{{_tex_escape(lane.label)}}}"]
+            if lane.kind == "value":
+                ticks = sorted({int(lo), int(hi)})
+                opts.append(_labels(ticks, [_buses.format_value(
+                    v % (1 << lane.bits), lane.bits, lane.format, prefix=True)
+                    for v in ticks]))
+        lines = [f"    \\nextgroupplot[{', '.join(opts)}]"]
+        roles = (("group", "fail") if i == 0 else ()) + ("bit",)
+        for key, _ls, label in style.legend_entries():
+            if key[0] in roles:
+                lines += [f"    \\addlegendimage{{color={_color(style, key)}, line width=1pt}}",
+                          f"    \\addlegendentry{{{_tex_escape(label)}}}"]
+        many = len(data.files) * (len(style.signals) if style.bits else 1)
+        for rid, sig, pane, col in series_keys:
+            if pane != lane.pane:
+                continue
+            boxed = pane == "digital" and sig in data.formats
+            alpha = 1.0 if boxed or many <= 50 else max(0.05, 50.0 / many)
+            color = _color(style, style.lane_color_key(rid, sig))
+            lines.append(f"    \\addplot [color={color}, no marks, line width=0.5pt,"
+                         f" opacity={alpha:.3f}] table [x={series_x[col]}, y={col}]"
+                         f" {{\\datatable}};")
+        if lane.kind == "digital":
+            texts = [_buses.ValueText(t.pane, t.x0 * data.x_scale, t.x1 * data.x_scale,
+                                      t.y, t.text) for t in data.texts]
+            lines += [f"    \\node[font=\\tiny] at (axis cs:{x:.8g},{y:g}) {{{text}}};"
+                      for x, y, text in _buses.fitting_texts(
+                          texts, (x0, x1), width, digit_cm)]
+        blocks.append("\n".join(lines))
+
+    tex_content = (
+        f"{_large_figure_note(table)}% {title}, stacked\n"
+        "% Requires: \\usepgfplotslibrary{groupplots}\n"
+        f"\\pgfplotstableread[col sep=comma]{{{csv_filename}}}\\datatable\n\n"
+        f"{_emit_color_defs([(tex, rgb) for tex, rgb in names])}"
+        "\\begin{center}\n"
+        "\\begin{tikzpicture}\n"
+        "\\begin{groupplot}[\n"
+        "    group style={\n"
+        f"        group size=1 by {len(data.lanes)}, vertical sep=3pt,\n"
+        "        xticklabels at=edge bottom,\n"
+        "    },\n"
+        f"    scale only axis, width={width:g}cm, xmin={x0:.8g}, xmax={x1:.8g},\n"
+        "    xmajorgrids, grid style={solid, gray!20},\n"
+        "    scaled x ticks=false, scaled y ticks=false, max space between ticks=25pt,\n"
+        "    y tick label style={font=\\scriptsize, /pgf/number format/.cd, fixed, precision=3},\n"
+        "    ylabel style={rotate=-90, anchor=east, font=\\small},\n"
+        "    legend columns=-1,\n"
+        "    legend style={\n"
+        "        fill=white, draw=black!30, rounded corners=1pt,\n"
+        "        at={(0.99,0.95)}, anchor=north east, font=\\tiny\n"
+        "    },\n"
+        "    axis line style={thick}, tick style={thick, black}\n"
+        "]\n"
+        + "\n".join(blocks) + "\n"
+        "\\end{groupplot}\n"
+        "\\end{tikzpicture}\n"
+        "\\end{center}\n"
+    )
+    tex_path = Path(out_dir) / f"{name}_plot.tex"
+    tex_path.write_text(tex_content, encoding="utf-8")
+    return tex_path
+
 
 def generate_transient_latex_export(
     out_dir: str,
@@ -339,51 +486,24 @@ def generate_transient_latex_export(
     equations: list | None = None,
     group_map: dict | None = None,
     group_label: str = "",
+    pass_map: dict | None = None,
+    data=None,
 ) -> tuple[str, str]:
     """Export a transient overlay (time vs signal) as CSV + pgfplots .tex.
 
     *group_map* (``run_id -> value``, ``transient_loader.run_group_map``) and
-    *group_label* group the curves as the figure does.
+    *group_label* group the curves as the figure does; *pass_map*
+    (``transient_loader.run_pass_map``) draws failing runs red when ungrouped,
+    as the figure does. Time is in the figure's unit (s / ms / µs / ns).
 
     Returns ``(csv_path, tex_path)``. Raises ``ValueError`` if no data could be
     collected (no matching runs, missing 'time' column, etc.).
     """
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    run_files = _collect_run_files(tran_dir, run_ids)
-
-    def y_for(df, sig):
-        if sig in df.columns:
-            return [("", df[sig])]
-        return []
-
-    table, series_keys, series_x = _build_xy_table(
-        run_files, signals, x_col="time",
-        y_columns_for_signal=y_for, equations=equations,
-    )
-    if table.empty or not series_keys:
-        raise ValueError("No transient data available for the current selection.")
-
-    # Auto-scale time to a readable unit (s / ms / µs / ns), matching the GUI.
-    # Every run has its own time column (adaptive timesteps) — scale them all.
-    x_cols = sorted(set(series_x.values()))
-    all_x = np.concatenate([table[c].to_numpy() for c in x_cols])
-    t_scale, t_unit = _time_autoscale(all_x)
-    if t_scale != 1.0:
-        for c in x_cols:
-            table[c] = table[c] * t_scale
-
-    csv_filename = f"{name}_plot.csv"
-    csv_path = Path(out_dir) / csv_filename
-    table.to_csv(csv_path, index=False)
-    styles = _chipify_curve_styles(series_keys, signals,
-                                   [rid for rid, _ in run_files],
-                                   group_map, group_label)
-    tex_path = _write_overlay_tex(
-        out_dir, name, csv_filename, series_keys, series_x, styles,
-        xlabel=f"Time ({t_unit})", ylabel="Signal Value",
-        title_prefix="Transient Overlay",
-    )
-    return csv_path, tex_path
+    return _write_single_axis_overlay(
+        "transient", out_dir, name, tran_dir, run_ids, signals, equations,
+        group_map, group_label, pass_map, data, "",
+        xlabel="Time", ylabel="Signal Value", title_prefix="Transient Overlay",
+        empty="transient")
 
 
 def generate_dc_sweep_latex_export(
@@ -395,36 +515,16 @@ def generate_dc_sweep_latex_export(
     equations: list | None = None,
     group_map: dict | None = None,
     group_label: str = "",
+    pass_map: dict | None = None,
+    data=None,
 ) -> tuple[str, str]:
     """Export a DC sweep overlay (sweep vs signal) as CSV + pgfplots .tex,
-    grouped as in :func:`generate_transient_latex_export`."""
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    run_files = _collect_run_files(dc_dir, run_ids)
-
-    def y_for(df, sig):
-        if sig in df.columns:
-            return [("", df[sig])]
-        return []
-
-    table, series_keys, series_x = _build_xy_table(
-        run_files, signals, x_col="sweep",
-        y_columns_for_signal=y_for, equations=equations,
-    )
-    if table.empty or not series_keys:
-        raise ValueError("No DC sweep data available for the current selection.")
-
-    csv_filename = f"{name}_plot.csv"
-    csv_path = Path(out_dir) / csv_filename
-    table.to_csv(csv_path, index=False)
-    styles = _chipify_curve_styles(series_keys, signals,
-                                   [rid for rid, _ in run_files],
-                                   group_map, group_label)
-    tex_path = _write_overlay_tex(
-        out_dir, name, csv_filename, series_keys, series_x, styles,
-        xlabel="Sweep", ylabel="Signal Value",
-        title_prefix="DC Sweep Overlay",
-    )
-    return csv_path, tex_path
+    styled as in :func:`generate_transient_latex_export`."""
+    return _write_single_axis_overlay(
+        "dc", out_dir, name, dc_dir, run_ids, signals, equations,
+        group_map, group_label, pass_map, data, "",
+        xlabel="Sweep", ylabel="Signal Value", title_prefix="DC Sweep Overlay",
+        empty="DC sweep")
 
 
 def generate_noise_latex_export(
@@ -436,37 +536,46 @@ def generate_noise_latex_export(
     equations: list | None = None,
     group_map: dict | None = None,
     group_label: str = "",
+    pass_map: dict | None = None,
+    data=None,
 ) -> tuple[str, str]:
     """Export a noise-spectrum overlay (frequency vs V/√Hz, log-log) as CSV +
-    pgfplots .tex, grouped as in :func:`generate_transient_latex_export`."""
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    run_files = _collect_run_files(noise_dir, run_ids)
+    pgfplots .tex, styled as in :func:`generate_transient_latex_export`."""
+    return _write_single_axis_overlay(
+        "noise", out_dir, name, noise_dir, run_ids, signals, equations,
+        group_map, group_label, pass_map, data, "",
+        xlabel="Frequency (Hz)",
+        ylabel=r"Noise density (V/$\sqrt{\mathrm{Hz}}$)",
+        title_prefix="Noise Spectrum", empty="noise", xmode="log", ymode="log")
 
-    def y_for(df, sig):
-        if sig in df.columns:
-            return [("", df[sig])]
-        return []
 
-    table, series_keys, series_x = _build_xy_table(
-        run_files, signals, x_col="frequency",
-        y_columns_for_signal=y_for, equations=equations,
-    )
-    if table.empty or not series_keys:
-        raise ValueError("No noise data available for the current selection.")
+def generate_spectrum_latex_export(
+    out_dir: str,
+    name: str,
+    tran_dir: str,
+    run_ids: list[str],
+    signals: list[str],
+    equations: list | None = None,
+    group_map: dict | None = None,
+    group_label: str = "",
+    pass_map: dict | None = None,
+    data=None,
+    window: str = "",
+) -> tuple[str, str]:
+    """Export the amplitude spectra (dB) of the transients as CSV + .tex.
 
-    csv_filename = f"{name}_plot.csv"
-    csv_path = Path(out_dir) / csv_filename
-    table.to_csv(csv_path, index=False)
-    styles = _chipify_curve_styles(series_keys, signals,
-                                   [rid for rid, _ in run_files],
-                                   group_map, group_label)
-    tex_path = _write_overlay_tex(
-        out_dir, name, csv_filename, series_keys, series_x, styles,
-        xlabel="Frequency (Hz)", ylabel=r"Noise density (V/$\sqrt{\mathrm{Hz}}$)",
-        xmode="log", ymode="log",
-        title_prefix="Noise Spectrum",
-    )
-    return csv_path, tex_path
+    The curves are the figure's FFTs (``chipify.spectrum``, *window* as in the
+    figure), not the captured time-domain data, on a log frequency axis.
+    """
+    from chipify import spectrum
+    data = _overlay("spectrum", tran_dir, run_ids, signals, equations, data, window)
+    label = spectrum.WINDOW_LABELS[data.window] if data.window else "Hann"
+    return _write_single_axis_overlay(
+        "spectrum", out_dir, name, tran_dir, run_ids, signals, equations,
+        group_map, group_label, pass_map, data, window,
+        xlabel="Frequency (Hz)", ylabel="Amplitude (dB)",
+        title_prefix=f"Spectrum ({label} window)", empty="spectrum",
+        xmode="log")
 
 
 def generate_bode_latex_export(
@@ -478,32 +587,19 @@ def generate_bode_latex_export(
     equations: list | None = None,
     group_map: dict | None = None,
     group_label: str = "",
+    pass_map: dict | None = None,
+    data=None,
 ) -> tuple[str, str]:
     """Export a Bode overlay (frequency vs mag-in-dB and phase) as CSV + .tex.
 
     Uses pgfplots' ``groupplots`` library to stack magnitude (dB) above phase
     (degrees) with a shared logarithmic frequency axis. The phase is the
     figure's continuous one (``bode.continuous_phase``), and the curves are
-    grouped as in :func:`generate_transient_latex_export`.
+    styled as in :func:`generate_transient_latex_export`.
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    run_files = _collect_run_files(ac_dir, run_ids)
-
-    def y_for(df, sig):
-        mag_col = f"{sig}_mag"
-        ph_col = f"{sig}_phase"
-        out: list[tuple[str, pd.Series]] = []
-        if mag_col in df.columns:
-            mag = np.maximum(np.abs(df[mag_col].to_numpy()), 1e-30)
-            out.append(("mag", pd.Series(20.0 * np.log10(mag))))
-        if ph_col in df.columns:
-            out.append(("phase", pd.Series(continuous_phase(df[ph_col]))))
-        return out
-
-    table, series_keys, series_x = _build_xy_table(
-        run_files, signals, x_col="frequency",
-        y_columns_for_signal=y_for, equations=equations,
-    )
+    data = _overlay("ac", ac_dir, run_ids, signals, equations, data)
+    table, series_keys, series_x = _build_xy_table(data)
     if table.empty or not series_keys:
         raise ValueError("No AC/Bode data available for the current selection.")
 
@@ -511,9 +607,8 @@ def generate_bode_latex_export(
     csv_path = Path(out_dir) / csv_filename
     table.to_csv(csv_path, index=False)
 
-    styles = _chipify_curve_styles(series_keys, signals,
-                                   [rid for rid, _ in run_files],
-                                   group_map, group_label)
+    styles = _chipify_curve_styles(series_keys, data.signals, data.run_ids,
+                                   group_map, group_label, pass_map)
 
     mag_keys = [k for k in series_keys if k[2] == "mag"]
     phase_keys = [k for k in series_keys if k[2] == "phase"]
@@ -539,7 +634,7 @@ def generate_bode_latex_export(
     tex_filename = f"{name}_plot.tex"
     color_block = _emit_color_defs(styles.color_defs)
     tex_content = (
-        f"% Bode plot for {name}\n"
+        f"{_large_figure_note(table)}% Bode plot for {name}\n"
         "% Requires: \\usepgfplotslibrary{groupplots}\n"
         f"\\pgfplotstableread[col sep=comma]{{{csv_filename}}}\\datatable\n\n"
         f"{color_block}"
@@ -575,14 +670,16 @@ def generate_bode_latex_export(
     return csv_path, tex_path
 
 
-#: Analysis kind -> ``(overlay generator, default file stem)``. The one table
+#: Waveform view -> ``(overlay generator, default file stem)``. The one table
 #: behind the Plots tab's and the dashboard cell's TeX export and the report's
-#: ``latex`` format, as ``plot_manager.WAVEFORM_DRAWERS`` is for the figures.
+#: ``latex`` format, keyed like ``plot_manager.WAVEFORM_DRAWERS``: by what is
+#: drawn, so the spectrum (a view of the transient CSVs) has its own entry.
 OVERLAY_LATEX_EXPORTS = {
     "transient": (generate_transient_latex_export, "transient"),
     "dc": (generate_dc_sweep_latex_export, "dc_sweep"),
     "ac": (generate_bode_latex_export, "bode"),
     "noise": (generate_noise_latex_export, "noise"),
+    "spectrum": (generate_spectrum_latex_export, "spectrum"),
 }
 
 
@@ -597,6 +694,10 @@ _TEX_SPECIALS = {
     "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "$": r"\$",
     "&": r"\&", "#": r"\#", "^": r"\^{}", "_": r"\_", "%": r"\%",
     "~": r"\textasciitilde{}",
+    # Characters the plot titles and labels use that pdflatex's default
+    # input encoding does not define (σ stopped the QQ plot's TeX).
+    "σ": r"$\sigma$", "μ": r"$\mu$", "²": r"$^2$", "√": r"$\surd$",
+    "—": "---", "µ": r"\textmu{}",
 }
 
 
@@ -855,14 +956,38 @@ def _letters(i: int) -> str:
     return out
 
 
+def _spec_lines(spec_limits) -> str:
+    """The histogram's dashed red spec-limit lines, with legend entries.
+
+    Each line spans the full height (``rel axis cs``); an invisible point at
+    the limit widens the x range to include it, as ``axvline`` widens the
+    figure's.
+    """
+    out = []
+    for label, value in zip(("Min Spec", "Max Spec"), spec_limits or (None, None)):
+        if value is None:
+            continue
+        v = float(value)
+        out.append(
+            f"    % --- {label} ---\n"
+            f"    \\addplot [draw=none, forget plot] coordinates {{({v:.10g},0)}};\n"
+            f"    \\draw [color=cfSpec, dashed, very thick] ({{axis cs:{v:.10g},0}} |- {{rel axis cs:0,0}})"
+            f" -- ({{axis cs:{v:.10g},0}} |- {{rel axis cs:0,1}});\n"
+            f"    \\addlegendimage{{color=cfSpec, dashed, very thick}}\n"
+            f"    \\addlegendentry{{{label} ({value:.4g})}}\n")
+    return "".join(out)
+
+
 def generate_latex_export(param_name, data_series, dist_type, bins, output_dir,
-                          group_series=None):
+                          group_series=None, spec_limits=None):
     """Write ``<param>_plot.csv`` + ``.tex`` for one measurement's distribution.
 
     *group_series* is the swept input the histogram is grouped by: a Series
     named after its column and aligned with *data_series* by index. It draws
     one histogram and fit per group value, in the figure's order and colours
     (``data_loader.histogram_groups``, ``palette.category_color``).
+    *spec_limits* is the measurement's ``(min, max)``
+    (``data_loader.spec_limits``), drawn as the figure's dashed red lines.
 
     Returns ``(csv_path, tex_path)``, or ``None`` when the series holds no
     numeric data (callers must not report success then).
@@ -872,7 +997,7 @@ def generate_latex_export(param_name, data_series, dist_type, bins, output_dir,
         return None
     if group_series is not None and group_series.name:
         return _generate_grouped_histogram(param_name, data_series, group_series,
-                                           dist_type, bins, output_dir)
+                                           dist_type, bins, output_dir, spec_limits)
 
     # 1. Compute the histogram.
     x_hist, y_hist, counts = _histogram_xy(data, bins)
@@ -926,6 +1051,7 @@ def generate_latex_export(param_name, data_series, dist_type, bins, output_dir,
 {read_macros}
 % Define helper macro (if not already defined globally)
 \\providecommand{{\\formatnum}}[2]{{\\pgfmathprintnumber[fixed, precision=#1, zerofill]{{#2}}}}
+\\definecolor{{cfSpec}}{{rgb}}{{{_hex_rgb(SPEC_HEX)}}}
 
 \\begin{{center}}
 \\begin{{tikzpicture}}
@@ -957,6 +1083,7 @@ def generate_latex_export(param_name, data_series, dist_type, bins, output_dir,
     \\addlegendentry{{{fit_legend_latex}}}
 """
 
+    tex_content += _spec_lines(spec_limits)
     tex_content += """\\end{axis}
 \\end{tikzpicture}
 \\end{center}
@@ -968,7 +1095,7 @@ def generate_latex_export(param_name, data_series, dist_type, bins, output_dir,
 
 
 def _generate_grouped_histogram(param_name, data_series, group_series,
-                                dist_type, bins, output_dir):
+                                dist_type, bins, output_dir, spec_limits=None):
     """:func:`generate_latex_export` grouped: one histogram and fit per group.
 
     As the figure draws it: the groups of ``data_loader.histogram_groups``, the
@@ -1057,7 +1184,7 @@ def _generate_grouped_histogram(param_name, data_series, group_series,
         "% Define helper macro (if not already defined globally)\n"
         "\\providecommand{\\formatnum}[2]{\\pgfmathprintnumber"
         "[fixed, precision=#1, zerofill]{#2}}\n\n"
-        f"{_emit_color_defs(color_defs)}"
+        f"{_emit_color_defs(color_defs + [('cfSpec', _hex_rgb(SPEC_HEX))])}"
         "\\begin{center}\n"
         "\\begin{tikzpicture}\n"
         "\\begin{axis}[\n"
@@ -1076,6 +1203,7 @@ def _generate_grouped_histogram(param_name, data_series, group_series,
         "    axis line style={thick}, tick style={thick, black}\n"
         "]\n"
         + "".join(plots)
+        + _spec_lines(spec_limits)
         + "\\end{axis}\n"
         "\\end{tikzpicture}\n"
         "\\end{center}\n"
@@ -1083,3 +1211,362 @@ def _generate_grouped_histogram(param_name, data_series, group_series,
     tex_path = Path(output_dir) / f"{stem}_plot.tex"
     tex_path.write_text(tex_content, encoding="utf-8")
     return csv_path, tex_path
+
+
+# ── Advanced (Analytics) plots ───────────────────────────────────────────────
+# Each generator writes what ``plot_manager.draw_adv_plot`` draws, from the
+# same headless ``plot_data`` computation: the yield matrix, the correlation
+# heatmap, the tornado and the fail breakdown. Shapes are drawn as explicit
+# rectangles and arcs in axis coordinates, so the output does not depend on
+# the document's ``\pgfplotsset{compat=…}`` (bar widths in axis units do).
+
+#: The print theme's text colour (``plot_manager.PRINT_THEME["fg"]``).
+_PRINT_FG = "#2b2b2b"
+#: Masked cells of the correlation heatmap (the figure's ``set_bad``).
+_MASKED_HEX = "#7f7f7f"
+#: The tornado's positive / negative bars, ungrouped.
+TORNADO_POS_HEX = "#2ecc71"
+TORNADO_NEG_HEX = "#e74c3c"
+#: Spec-limit lines (histogram, distribution plots).
+SPEC_HEX = "#e74c3c"
+
+
+def _xcolor(rgb) -> str:
+    """An RGB tuple or hex string as an inline xcolor expression."""
+    r, g, b = (float(v) for v in _rgb_tex(rgb).split(","))
+    return f"{{rgb,1:red,{r:.4f};green,{g:.4f};blue,{b:.4f}}}"
+
+
+def _colormap(stops) -> str:
+    """A pgfplots ``colormap`` value from palette stops."""
+    return " ".join(f"rgb=({r:.4f},{g:.4f},{b:.4f})" for r, g, b in stops)
+
+
+def _tick_list(labels) -> tuple[str, str]:
+    ticks = ",".join(str(i) for i in range(len(labels)))
+    names = ",".join("{" + _tex_escape(lab) + "}" for lab in labels)
+    return ticks, names
+
+
+def _write_matrix_tex(out_dir: str, name: str, *, values: np.ndarray,
+                      xlabels, ylabels, cell_color, cell_text, title: str,
+                      xlabel: str, ylabel: str, stops, vmin: float, vmax: float,
+                      rotate_x: bool = False) -> tuple[Path, Path]:
+    """A heat map as pgfplots axis with one filled rectangle per cell.
+
+    *values* is ``[row][col]`` (rows top to bottom, as ``matshow`` draws
+    them); *cell_color(v)* the fill of a cell, *cell_text(v)* its label and
+    text colour (``None`` for no label). NaN cells are left out.
+    """
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    ny, nx = values.shape
+    long = [{"row": ylabels[i], "column": xlabels[j], "value": values[i, j]}
+            for i in range(ny) for j in range(nx)]
+    csv_path = Path(out_dir) / f"{name}_plot.csv"
+    pd.DataFrame(long).to_csv(csv_path, index=False, na_rep="nan")
+
+    cells: list[str] = []
+    for i in range(ny):
+        for j in range(nx):
+            v = values[i, j]
+            if isinstance(v, float) and np.isnan(v):
+                continue
+            cells.append(f"    \\fill [fill={_xcolor(cell_color(v))}] "
+                         f"(axis cs:{j - 0.5},{i - 0.5}) rectangle "
+                         f"(axis cs:{j + 0.5},{i + 0.5});")
+            label = cell_text(v)
+            if label is not None:
+                text, color = label
+                cells.append(f"    \\node [text={_xcolor(color)}, font=\\small] "
+                             f"at (axis cs:{j},{i}) {{{text}}};")
+    xticks, xnames = _tick_list(xlabels)
+    yticks, ynames = _tick_list(ylabels)
+    x_style = ("    xticklabel style={rotate=45, anchor=north east, font=\\small},\n"
+               if rotate_x else "")
+    tex = (
+        f"% {title}\n"
+        "% Data: " + csv_path.name + "\n"
+        "\\begin{center}\n"
+        "\\begin{tikzpicture}\n"
+        "\\begin{axis}[\n"
+        f"    title={{{_tex_escape(title)}}},\n"
+        f"    xlabel={{{_tex_escape(xlabel)}}}, ylabel={{{_tex_escape(ylabel)}}},\n"
+        "    scale only axis, width=8cm, height=8cm,\n"
+        f"    xmin=-0.5, xmax={nx - 0.5}, ymin=-0.5, ymax={ny - 0.5}, y dir=reverse,\n"
+        f"    xtick={{{xticks}}}, xticklabels={{{xnames}}},\n"
+        f"    ytick={{{yticks}}}, yticklabels={{{ynames}}},\n"
+        f"{x_style}"
+        "    tick style={draw=none}, axis on top,\n"
+        f"    colormap={{chipify}}{{{_colormap(stops)}}},\n"
+        f"    colorbar, point meta min={vmin}, point meta max={vmax},\n"
+        "]\n"
+        + "\n".join(cells) + "\n"
+        "\\end{axis}\n"
+        "\\end{tikzpicture}\n"
+        "\\end{center}\n"
+    )
+    tex_path = Path(out_dir) / f"{name}_plot.tex"
+    tex_path.write_text(tex, encoding="utf-8")
+    return csv_path, tex_path
+
+
+def generate_corner_yield_latex_export(out_dir: str, name: str,
+                                       matrix) -> tuple[Path, Path]:
+    """Export a corner yield matrix (``plot_data.YieldMatrix``) as CSV + .tex:
+    yield per block in the figure's red-yellow-green, with its percentages."""
+    from chipify.palette import RDYLGN_STOPS, rdylgn
+
+    table = matrix.table
+
+    def _text(v):
+        # The figure's rule: black on the light mid-range cells.
+        return (f"{v * 100:.0f}\\%", "#000000" if 0.3 < v < 0.7 else _PRINT_FG)
+
+    return _write_matrix_tex(
+        out_dir, name, values=table.to_numpy(dtype=float),
+        xlabels=[str(c) for c in table.columns], ylabels=[str(i) for i in table.index],
+        cell_color=rdylgn, cell_text=_text, title=matrix.title,
+        xlabel=matrix.x_col, ylabel=matrix.y_col, stops=RDYLGN_STOPS,
+        vmin=0, vmax=1)
+
+
+def generate_correlation_latex_export(out_dir: str, name: str,
+                                      corr: pd.DataFrame) -> tuple[Path, Path]:
+    """Export a correlation heatmap (``plot_data.correlation``) as CSV + .tex,
+    the self-correlation diagonal grey as in the figure."""
+    from chipify.palette import COOLWARM_STOPS, coolwarm
+
+    values = corr.to_numpy(dtype=float).copy()
+    diagonal = np.eye(len(values), dtype=bool)
+
+    def _color(v):
+        return coolwarm((v + 1.0) / 2.0)
+
+    # The diagonal is drawn grey, not coloured: write it as its own value.
+    out = _write_matrix_tex(
+        out_dir, name, values=np.where(diagonal, np.nan, values),
+        xlabels=list(map(str, corr.columns)), ylabels=list(map(str, corr.index)),
+        cell_color=_color, cell_text=lambda _v: None,
+        title="Parameter Correlation Matrix", xlabel="", ylabel="",
+        stops=COOLWARM_STOPS, vmin=-1, vmax=1, rotate_x=True)
+    tex = out[1].read_text(encoding="utf-8")
+    grey = "\n".join(f"    \\fill [fill={_xcolor(_MASKED_HEX)}] (axis cs:{k - 0.5},{k - 0.5})"
+                     f" rectangle (axis cs:{k + 0.5},{k + 0.5});"
+                     for k in range(len(values)))
+    tex = tex.replace("\\end{axis}", grey + "\n\\end{axis}", 1)
+    out[1].write_text(tex, encoding="utf-8")
+    pd.DataFrame(values, index=corr.index, columns=corr.columns).to_csv(out[0])
+    return out
+
+
+def generate_tornado_latex_export(out_dir: str, name: str,
+                                  bars) -> tuple[Path, Path]:
+    """Export a sensitivity tornado (``plot_data.Tornado``) as CSV + .tex.
+
+    Ungrouped, a green bar is a positive correlation and a red one negative;
+    grouped, each parameter has one bar per group value in the group's
+    colour, as the figure draws them.
+    """
+    if bars is None or not bars.bars:
+        raise ValueError("No sensitivity data for the current selection.")
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    labels = [p for p, _ in bars.bars]
+    n = len(bars.groups)
+    height = 0.8 / n if bars.grouped else 0.8
+    records, shapes, legend = [], [], []
+    for k, g in enumerate(bars.groups):
+        color = category_color(k, n) if bars.grouped else None
+        if bars.grouped:
+            legend.append(f"    \\addlegendimage{{area legend, fill={_xcolor(color)},"
+                          " fill opacity=0.8, draw=black}\n"
+                          f"    \\addlegendentry{{{_tex_escape(f'{bars.group}={g}')}}}")
+        for i, (param, values) in enumerate(bars.bars):
+            v = values[k]
+            records.append({"parameter": param, "group": "" if g is None else g,
+                            "correlation": v})
+            if np.isnan(v):
+                continue
+            y = i - 0.4 + height * (k + 0.5) if bars.grouped else float(i)
+            fill = color if bars.grouped else (TORNADO_POS_HEX if v >= 0 else TORNADO_NEG_HEX)
+            shapes.append(f"    \\filldraw [fill={_xcolor(fill)}, fill opacity=0.8,"
+                          " draw=black, line width=0.4pt]"
+                          f" (axis cs:0,{y - height / 2:.4f}) rectangle"
+                          f" (axis cs:{v:.6g},{y + height / 2:.4f});")
+    csv_path = Path(out_dir) / f"{name}_plot.csv"
+    pd.DataFrame(records).to_csv(csv_path, index=False, na_rep="nan")
+
+    vals = [v for _, vs in bars.bars for v in vs if not np.isnan(v)] + [0.0]
+    lo, hi = min(vals), max(vals)
+    pad = (hi - lo) * 0.05 or 0.05
+    ticks, names = _tick_list(labels)
+    title = f"Sensitivity Analysis for: {bars.target}"
+    if bars.grouped:
+        title += f", grouped by {bars.group}"
+    tex = (
+        f"% {title}\n"
+        "\\begin{center}\n"
+        "\\begin{tikzpicture}\n"
+        "\\begin{axis}[\n"
+        f"    title={{{_tex_escape(title)}}},\n"
+        "    xlabel={Correlation Impact (Sensitivity)},\n"
+        "    scale only axis, width=10cm, height=6cm,\n"
+        f"    xmin={lo - pad:.6g}, xmax={hi + pad:.6g},"
+        f" ymin=-0.6, ymax={len(labels) - 0.4},\n"
+        f"    ytick={{{ticks}}}, yticklabels={{{names}}},\n"
+        "    xmajorgrids, grid style={dashed, gray!30},\n"
+        "    legend cell align={left},\n"
+        "    legend style={fill=white, draw=black!30, font=\\small,"
+        " at={(0.97,0.03)}, anchor=south east},\n"
+        "    axis line style={thick}, tick style={thick, black}\n"
+        "]\n"
+        + ("\n".join(legend) + "\n" if legend else "")
+        + "\n".join(shapes) + "\n"
+        f"    \\draw [gray] (axis cs:0,-0.6) -- (axis cs:0,{len(labels) - 0.4});\n"
+        "\\end{axis}\n"
+        "\\end{tikzpicture}\n"
+        "\\end{center}\n"
+    )
+    tex_path = Path(out_dir) / f"{name}_plot.tex"
+    tex_path.write_text(tex, encoding="utf-8")
+    return csv_path, tex_path
+
+
+#: The fail breakdown's message colours (``plot_data.FailBreakdown.status``).
+_STATUS_HEX = {"neutral": _PRINT_FG, "error": "#e74c3c", "warn": "#f39c12",
+               "ok": "#2ecc71"}
+
+
+def generate_fail_breakdown_latex_export(out_dir: str, name: str,
+                                         breakdown) -> tuple[Path, Path]:
+    """Export the fail breakdown (``plot_data.FailBreakdown``) as CSV + .tex.
+
+    A plain TikZ pie, no extra package: the figure's slices, start angle 140°
+    counter-clockwise, Pastel1 colours, the largest slice pulled out, one
+    decimal of percent inside and the measurement name outside. Without a
+    failure the figure's message is written instead (100 % yield is a
+    result, not an error).
+    """
+    from chipify.palette import pastel1_samples
+
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    counts = breakdown.counts
+    total = sum(counts.values())
+    csv_path = Path(out_dir) / f"{name}_plot.csv"
+    pd.DataFrame([{"measurement": k, "failures": v,
+                   "percent": 100.0 * v / total if total else 0.0}
+                  for k, v in counts.items()],
+                 columns=["measurement", "failures", "percent"]).to_csv(csv_path, index=False)
+    title = "Fail Breakdown: Which constraints caused failures?"
+    if not counts:
+        body = (f"  \\node [align=center, font=\\bfseries\\large,"
+                f" text={_xcolor(_STATUS_HEX[breakdown.status])}] at (0,0)"
+                f" {{{_tex_escape(breakdown.message).replace(chr(10), ' ' + chr(92) + chr(92) + ' ')}}};\n")
+    else:
+        colors = pastel1_samples(len(counts))
+        biggest = max(counts.values())
+        parts = []
+        angle = 140.0
+        for (label, size), color in zip(counts.items(), colors):
+            sweep = 360.0 * size / total
+            a0, a1 = angle, angle + sweep
+            mid = (a0 + a1) / 2.0
+            shift = 0.1 if size == biggest else 0.0
+            anchor = "east" if 90.0 < (mid % 360.0) < 270.0 else "west"
+            parts.append(
+                f"  \\begin{{scope}}[shift={{({mid:.3f}:{shift})}}]\n"
+                f"    \\filldraw [fill={_xcolor(color)}, draw={_xcolor('#c8c8c8')}, line width=0.8pt]"
+                f" (0,0) -- ({a0:.3f}:1) arc[start angle={a0:.3f}, end angle={a1:.3f}, radius=1] -- cycle;\n"
+                f"    \\node [font=\\bfseries\\small] at ({mid:.3f}:0.6)"
+                f" {{{100.0 * size / total:.1f}\\%}};\n"
+                f"    \\node [anchor={anchor}, font=\\small] at ({mid:.3f}:1.1)"
+                f" {{{_tex_escape(label)}}};\n"
+                "  \\end{scope}\n")
+            angle = a1
+        body = "".join(parts)
+    tex = (
+        f"% {title}\n"
+        "% Data: " + csv_path.name + "\n"
+        "\\begin{center}\n"
+        "\\begin{tikzpicture}[scale=2.5]\n"
+        f"  \\node [font=\\bfseries] at (0,1.45) {{{_tex_escape(title)}}};\n"
+        + body +
+        "\\end{tikzpicture}\n"
+        "\\end{center}\n"
+    )
+    tex_path = Path(out_dir) / f"{name}_plot.tex"
+    tex_path.write_text(tex, encoding="utf-8")
+    return csv_path, tex_path
+
+
+#: Analytics modes with a pgfplots generator (plot plugins answer through
+#: ``supports_latex``; see :func:`adv_latex_available`).
+ADV_LATEX_MODES = ("Scatter Plot", "Corner Yield Matrix", "Correlation Heatmap",
+                   "Sensitivity (Tornado)", "Fail Breakdown (Pie Chart)")
+
+
+def _plot_plugin(mode: str):
+    try:
+        from chipify.plugin_loader import get_plot_plugins
+        for cls in get_plot_plugins():
+            if cls.name == mode:
+                return cls
+    except Exception:  # noqa: BLE001 — a broken plugin has no TeX
+        return None
+    return None
+
+
+def adv_latex_available(mode: str) -> bool:
+    """True when Analytics *mode* has a TeX export: the one question the
+    Analytics tab, the dashboard cell and the report renderer ask."""
+    if mode in ADV_LATEX_MODES:
+        return True
+    cls = _plot_plugin(mode)
+    return bool(cls is not None and getattr(cls, "supports_latex", False))
+
+
+def generate_adv_latex_export(out_dir: str, name: str, mode: str, df, stim, *,
+                              x_col: str = "", y_col: str = "", target: str = "",
+                              group_col: str = "", plugin_param=None
+                              ) -> tuple[Path, Path]:
+    """Write Analytics *mode* as CSV + .tex, from the rows its figure draws.
+
+    The same scoping as ``draw_adv_plot`` (``data_loader.plot_rows`` over
+    ``plot_data.adv_plot_columns``) and the same ``plot_data`` computation,
+    so the file holds what the figure shows. Raises ``ValueError`` when the
+    selection gives nothing to plot, and for a mode without a generator.
+    """
+    from chipify import data_loader as _dl
+    from chipify import plot_data
+
+    if df is None or stim is None:
+        raise ValueError("No simulation data loaded.")
+    rows = _dl.plot_rows(df, stim, plot_data.adv_plot_columns(
+        mode, x_col, y_col, target, plugin_param))
+    if mode == "Scatter Plot":
+        return generate_scatter_latex_export(out_dir, name, rows, x_col, y_col,
+                                             group_col or "")
+    if mode == "Corner Yield Matrix":
+        matrix = plot_data.corner_yield(rows, x_col, y_col)
+        if matrix is None:
+            raise ValueError("Pick the matrix's X and Y sweep parameters first.")
+        return generate_corner_yield_latex_export(out_dir, name, matrix)
+    if mode == "Correlation Heatmap":
+        corr = plot_data.correlation(rows)
+        if corr is None:
+            raise ValueError("Not enough varying data for a correlation map.")
+        return generate_correlation_latex_export(out_dir, name, corr)
+    if mode == "Sensitivity (Tornado)":
+        return generate_tornado_latex_export(
+            out_dir, name, plot_data.tornado(rows, stim, target, group_col))
+    if mode == "Fail Breakdown (Pie Chart)":
+        return generate_fail_breakdown_latex_export(
+            out_dir, name, plot_data.fail_breakdown(rows, stim))
+    cls = _plot_plugin(mode)
+    if cls is not None and getattr(cls, "supports_latex", False):
+        kwargs: dict = {}
+        if getattr(cls, "supports_param", False):
+            kwargs["param"] = plugin_param
+        if getattr(cls, "supports_group", False):
+            kwargs["group"] = _dl.group_column(rows, group_col) or None
+        return cls().export_latex(out_dir, name, rows, stim, **kwargs)
+    raise ValueError(f"No TeX export for {mode!r}.")

@@ -134,6 +134,9 @@ _TYPE_OPTIONS = {
     "tornado": {"target": "gain"},
     "fail_breakdown": {},
     "histogram": {"param": "gain"},
+    "qq": {"param": "gain"},
+    "ecdf": {"group": "temp"},
+    "yield_vs_spec": {"param": "gain", "group": "temp"},
 }
 
 
@@ -142,12 +145,13 @@ def test_every_non_waveform_type_renders_headless(ptype, tmp_path):
     """Parametrised over the registry, so a new type cannot land uncovered."""
     stim = _stim()
     stim.reports = ReportsConfig(
-        formats=["png", "svg"],
+        formats=["png", "svg", "latex"],
         plots=[PlotSpec(ptype, options=dict(_TYPE_OPTIONS[ptype]))],
     )
     result = rs.generate_reports(_results(), stim, "d.yaml", tmp_path)
     assert not result.warnings, result.warnings
-    assert len(result.files) == 2
+    # Every type supplies PNG, SVG and LaTeX (CSV + .tex).
+    assert sorted(p.suffix for p in result.files) == [".csv", ".png", ".svg", ".tex"]
     for path in result.files:
         assert path.exists() and path.stat().st_size > 0
 
@@ -158,7 +162,11 @@ def test_registry_and_test_matrix_stay_in_step():
     assert non_waveform == set(_TYPE_OPTIONS)
 
 
-def test_latex_on_an_unsupported_type_warns_but_keeps_the_other_formats(tmp_path):
+def test_latex_on_an_unsupported_type_warns_but_keeps_the_other_formats(
+        tmp_path, monkeypatch):
+    """A type without a generator (today: a third-party plot plugin)."""
+    from chipify import export_latex
+    monkeypatch.setattr(export_latex, "adv_latex_available", lambda _mode: False)
     stim = _stim()
     stim.reports = ReportsConfig(
         plots=[PlotSpec("tornado", formats=["png", "latex"],
@@ -313,13 +321,21 @@ def test_spectrum_plot_renders_from_the_transient_waveforms(tmp_path):
     assert stim.reports.plots[0].plot_type.kind == "transient"
     result = rs.generate_reports(_with_transient_waveforms(tmp_path), stim,
                                  "d.yaml", tmp_path)
-    assert sorted(f.name for f in result.files) == [
-        "spectrum_v_out_by_temp.png", "spectrum_v_out_by_temp.svg"]
+    names = sorted(f.name for f in result.files)
+    assert "spectrum_v_out_by_temp.png" in names
+    assert "spectrum_v_out_by_temp.svg" in names
+    tex = [f for f in result.files if f.suffix == ".tex"]
+    csv = [f for f in result.files if f.suffix == ".csv"]
+    assert len(tex) == 1 and len(csv) == 1, names
     assert all(f.stat().st_size > 0 for f in result.files)
-    # No pgfplots generator: the TeX overlay exporters would write the captured
-    # time-domain CSVs under the spectrum's name.
-    assert len(result.warnings) == 1, result.warnings
-    assert "LaTeX" in result.warnings[0] and "'spectrum'" in result.warnings[0]
+    assert not result.warnings, result.warnings
+    # The TeX holds the spectra (frequency, dB), not the time-domain capture:
+    # its x columns reach the Nyquist frequency of the 100 kHz sampling.
+    table = pd.read_csv(csv[0])
+    x_cols = [c for c in table.columns if c.startswith("x_")]
+    assert table[x_cols].max().max() > 1e4
+    text = tex[0].read_text(encoding="utf-8")
+    assert "Blackman-Harris window" in text and "xmode=log" in text
 
 
 def test_spectrum_page_in_the_pdf_uses_the_datasheet_window(tmp_path):

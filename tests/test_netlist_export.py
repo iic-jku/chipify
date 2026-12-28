@@ -22,6 +22,7 @@ from chipify.uikit.services import netlist_export
 
 class _FakeAnalysis:
     kind = "transient"
+    sources = ["out"]
 
     def jinja_var(self) -> str:
         return "tran_out_path"

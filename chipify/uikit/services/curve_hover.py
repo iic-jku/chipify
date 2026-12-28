@@ -13,8 +13,8 @@ The input is the ``line_map`` (``Line2D -> (run_id, signal)``) that
 already return, plus the results frame the overlay was drawn from.
 
 Two things make this different from the scatter hover, and both come from the
-same place — an overlay may hold ``transient_loader.RUN_CAP`` (500) runs of
-several thousand samples each:
+same place — an overlay may hold hundreds or thousands of runs (there is no
+cap on the selection) of several thousand samples each:
 
 - **Hit testing.** Looping ``Line2D.contains(event)`` re-transforms every
   vertex of every curve on every mouse move (~150 ms at that size) and answers
@@ -35,6 +35,7 @@ No GUI-toolkit imports — see CONTRIBUTING, "Architecture conventions".
 from __future__ import annotations
 
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
@@ -60,6 +61,17 @@ MAX_INDEX_CHUNKS = 120_000
 
 #: Fallback when the hovered axes carries no x label of its own.
 _X_FALLBACK = "x"
+
+#: Builds hit indexes ahead of the first hover (:meth:`CurveHoverManager.prepare`).
+_INDEX_BUILDER: ThreadPoolExecutor | None = None
+
+
+def _index_builder() -> ThreadPoolExecutor:
+    global _INDEX_BUILDER
+    if _INDEX_BUILDER is None:
+        _INDEX_BUILDER = ThreadPoolExecutor(max_workers=1,
+                                            thread_name_prefix="chipify-hover-index")
+    return _INDEX_BUILDER
 
 
 def x_axis_label(ax) -> str:
@@ -346,8 +358,13 @@ class CurveHoverState:
     this object's identity.
     """
 
-    def __init__(self, line_map, df=None, stim=None):
+    def __init__(self, line_map, df=None, stim=None, *, value_text=None, pick=None):
         self.line_map = line_map or {}
+        #: ``{line: x -> text}`` where the height of a curve is not its value,
+        #: and ``{axes: (x, y) -> hit or None}`` asked before the nearest curve
+        #: (``OverlayPainter.value_text`` / ``pick``).
+        self.value_text = value_text or {}
+        self.pick = pick or {}
         self.df = df           # the results frame the overlay was drawn from
         self.stim = stim       # util.Stimuli or None
 
@@ -375,6 +392,7 @@ class CurveHoverManager:
         self._state = None
         self._details: dict[str, list[str]] = {}
         self._index: dict = {}
+        self._pending: tuple | None = None    # (state, Future of {ax: index})
         self._last = None
         self._bg = None
         self._highlight = None    # (Line2D, the properties it had before)
@@ -402,8 +420,56 @@ class CurveHoverManager:
         self._state = None
         self._details = {}
         self._index = {}
+        self._pending = None
         self._last = None
         self._bg = None
+
+    def prepare(self, state) -> None:
+        """Build the hit index of every axes of *state* on a worker thread.
+
+        Built lazily, the index of a large overlay (4000 curves of 300
+        samples: 1.2 million) cost the first mouse move about 200 ms. Call
+        this once the curves are drawn; a hover that comes before the build
+        is done waits for it rather than starting another. The build only
+        reads the drawn lines' data and the axes' scales.
+        """
+        by_ax: dict = {}
+        for line, key in state.line_map.items():
+            if line.axes is not None:
+                by_ax.setdefault(line.axes, []).append((line, key))
+
+        def _build() -> dict:
+            out = {}
+            for ax, entries in by_ax.items():
+                index = _CurveIndex(ax, entries)
+                out[ax] = index if len(index) else None
+            return out
+
+        try:
+            future: Future = _index_builder().submit(_build)
+        except RuntimeError:          # interpreter shutting down
+            return
+        self._pending = (state, future)
+
+    def adopt_background(self) -> None:
+        """Take the canvas as it is now as the blit background.
+
+        For an overlay drawn in batches (``draw_artist`` + ``blit``, see
+        ``gui_qt/services/overlay_draw``): the canvas then shows every curve,
+        but no draw event was emitted after the last one. Without this, the
+        first hover would run a full ``canvas.draw()`` to get a background —
+        the one render of every curve the batches exist to avoid.
+        """
+        if not self._can_blit:
+            return
+        self._clear_highlight()
+        self._bubble.hide()
+        self._last = None
+        try:
+            self._bg = self._canvas.copy_from_bbox(self._fig.bbox)
+        except Exception:  # noqa: BLE001 — a canvas that cannot blit
+            log.debug("Could not adopt a blit background.", exc_info=True)
+            self._fall_back()
 
     def hide(self) -> None:
         """Drop the tooltip and the highlight, e.g. before exporting the figure."""
@@ -581,6 +647,13 @@ class CurveHoverManager:
             self._state = state
             self._index = {}
             self._details = run_detail_map(state.df, state.stim)
+        if self._pending is not None and self._pending[0] is state:
+            future = self._pending[1]
+            self._pending = None
+            try:
+                self._index.update(future.result())
+            except Exception:  # noqa: BLE001 — fall back to the lazy build
+                log.debug("Could not build the hover index ahead.", exc_info=True)
         index = self._index.get(ax, False)
         if index is False:
             entries = [(line, key) for line, key in state.line_map.items()
@@ -613,7 +686,9 @@ class CurveHoverManager:
         if index is None:
             self._hide()
             return
-        hit = index.hit(event.x, event.y, self._radius)
+        hit = state.pick[ax](event.xdata, event.ydata) if ax in state.pick else None
+        if hit is None:
+            hit = index.hit(event.x, event.y, self._radius)
         if hit is None:
             self._hide()
             return
@@ -624,8 +699,10 @@ class CurveHoverManager:
             return          # same sample: nothing to repaint
 
         from chipify.uikit.services.transient_loader import pad_run_id
+        worth = state.value_text.get(line)
         text = "\n".join(curve_tooltip_lines(
-            run_id, signal, x_axis_label(ax), x_value, y_value,
+            run_id, signal, x_axis_label(ax), x_value,
+            y_value if worth is None else worth(x_value),
             self._details.get(pad_run_id(run_id)),
         ))
         # Saving a background runs a draw, so do it before the highlight and

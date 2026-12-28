@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 from pathlib import Path
 
 from chipify import app_config, settings
+from chipify.analyses import net_of
 from chipify.engines.abort import is_aborted
 from chipify.engines.base import BaseSimulator, describe_exit_code, extract_error_line
 from chipify.engines.rawfile import read_raw_file as _read_raw_file
@@ -28,6 +30,11 @@ from chipify.engines.staging import staged_copy_is_stale
 from chipify.engines.xschem import run_xschem, safe_tb_file, safe_tb_path
 
 log = logging.getLogger("chipify.engines.vacask")
+
+
+_RE_CONTROL = re.compile(r"(?m)^[ \t]*control\b.*$")
+_RE_SAVE = re.compile(r"(?m)^[ \t]*save\b([^\n]*)$")
+_RE_SAVED_NODE = re.compile(r"""\bv\(\s*["']?([^()\s,"']+)["']?\s*\)""")
 
 
 # ── ng2vc converter resolution ────────────────────────────────────────────────
@@ -243,11 +250,12 @@ def _vacask_extract_results(raw_file: str | os.PathLike[str], test,
     scalar_strs: list[str] = []
     n_resolved = 0
     for val_obj in value_lst:
-        # 1. Direct .raw signal lookup by value name (works with VACASK meas
-        #    statements and direct node-voltage reads). Try a handful of
-        #    common naming variants because different raw formats label
-        #    node voltages differently (spectre: "out", ngspice: "v(out)").
-        name = val_obj.name.lower()
+        # 1. Direct .raw signal lookup by the testbench's name for the value
+        #    (``source``; an ``alias:`` only renames the result), which works
+        #    with VACASK meas statements and direct node-voltage reads. Try a
+        #    handful of common naming variants because different raw formats
+        #    label node voltages differently (spectre: "out", ngspice: "v(out)").
+        name = val_obj.source.lower()
         candidates = (
             name,
             _sanitise_key(name),
@@ -269,7 +277,7 @@ def _vacask_extract_results(raw_file: str | os.PathLike[str], test,
                     return None, (
                         f"MEASURE_ERROR({val_obj.name}): the .raw holds a complex AC "
                         f"vector under this name; add a measure: expression such as "
-                        f"last(abs({val_obj.name}))"
+                        f"last(abs({val_obj.source}))"
                     )
                 arr = arr.real
             arr = arr.astype(float)
@@ -278,8 +286,9 @@ def _vacask_extract_results(raw_file: str | os.PathLike[str], test,
             n_resolved += 1
             continue
 
-        # 2. Explicit measure: expression from YAML
-        expr = measure_exprs.get(val_obj.name, "")
+        # 2. Explicit measure: expression from YAML, under the measurement's
+        #    testbench name (or, failing that, its alias).
+        expr = measure_exprs.get(val_obj.source) or measure_exprs.get(val_obj.name, "")
         if expr:
             try:
                 val = _eval_measure_expr(expr, scalar_bucket)
@@ -295,7 +304,7 @@ def _vacask_extract_results(raw_file: str | os.PathLike[str], test,
         log.warning(
             "No value found for '%s' in VACASK .raw. Available signals: %s. "
             "Add a 'meas' statement in the testbench or a 'measure:' block in the YAML.",
-            val_obj.name, available,
+            val_obj.source, available,
         )
         scalar_strs.append("nan")
 
@@ -304,7 +313,7 @@ def _vacask_extract_results(raw_file: str | os.PathLike[str], test,
     # carry, so the right value/measure names are obvious from the result table.
     if n_resolved == 0:
         return None, (
-            f"NO_MATCHING_SIGNALS: none of {[v.name for v in value_lst]} found "
+            f"NO_MATCHING_SIGNALS: none of {[v.source for v in value_lst]} found "
             f"in VACASK .raw; available signals: {available[:40]}"
         )
 
@@ -406,6 +415,26 @@ class VacaskSimulator(BaseSimulator):
         # level below where relative paths in the deck were authored.
         return self.resolve_netlist_paths(
             sim_file.read_text(encoding="utf-8"), test)
+
+    def complete_deck(self, deck: str, signals: list[str]) -> str:
+        """Add a ``save`` for captured nets the deck's own ``save`` lines omit.
+
+        ``save all`` records everything only while it stands alone, so a deck
+        with ``all``, ``default`` or ``full`` is left as it is. An unknown node
+        ends the analysis; a net saved under another case is therefore not added
+        again (names are case-sensitive here, unlike the capture's lookup).
+        """
+        saved = " ".join(m.split("//")[0] for m in _RE_SAVE.findall(deck))
+        control = _RE_CONTROL.search(deck)
+        if not saved.strip() or control is None or {"all", "default", "full"} & set(saved.split()):
+            return deck
+        have = {n.lower() for n in _RE_SAVED_NODE.findall(saved)}
+        nets = {n.lower(): n for s in signals
+                if (n := (net_of(s) or "").replace(".", ":")) and n.lower() not in have}
+        if not nets:
+            return deck
+        line = "save " + " ".join(f"v('{n}')" for n in nets.values())
+        return deck[:control.end()] + "\n" + line + deck[control.end():]
 
     def run(self, netlist: str, timeout_sec: float = 10,
             test=None, analysis_tab_paths: dict | None = None) -> tuple:

@@ -230,6 +230,7 @@ def test_log_capture_failures_dedupes(caplog) -> None:
 class _StubValue:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.source = name  # the testbench's name: no alias
 
 
 class _StubAnalysis:

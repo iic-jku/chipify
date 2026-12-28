@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from chipify import settings
+from chipify.analyses import net_of, ngspice_vector
 from chipify.engines.abort import is_aborted
 from chipify.engines.base import (
     BaseSimulator,
@@ -37,6 +38,30 @@ _LINE_START = r"(?im)^[ \t]*(?:\*[ \t]*\{\{[^}\n]*\}\}[ \t]*)?"
 _RE_CONTROL = re.compile(_LINE_START + r"\.control\b.*$")
 _RE_ENDC = re.compile(_LINE_START + r"\.endc\b.*$")
 _RE_QUIT = re.compile(_LINE_START + r"(?:quit|exit)\b.*$")
+
+
+#: ``save`` arguments that already cover the node voltages.
+_SAVE_ALL = frozenset({"all", "allv", "nosub"})
+
+
+def _saved_vectors(deck: str) -> list[str]:
+    """The arguments of every ``save`` command and ``.save`` card in *deck*."""
+    out: list[str] = []
+    card = False
+    for raw in deck.splitlines():
+        line = raw.strip()
+        if card and line.startswith("+"):
+            out += line[1:].split()
+            continue
+        card = False
+        if not line or line.startswith("*"):
+            continue
+        for command in line.split(";"):
+            words = command.split()
+            if words and words[0].lower() in ("save", ".save"):
+                out += words[1:]
+                card = words[0].startswith(".")
+    return out
 
 
 def _inject_capture(netlist: str, injection: str) -> str:
@@ -117,10 +142,12 @@ class NgspiceSimulator(BaseSimulator):
         # Scalar capture: echo MY_DATA:$&<name0> $&<name1> ... in value_lst
         # order. Each datasheet scalar key must name a vector the testbench
         # defines (via let/meas); the run() side parses these positionally,
-        # so chipify now controls both ends and the order can't drift.
+        # so chipify now controls both ends and the order can't drift. The
+        # echo asks for the testbench's name (``source``); an ``alias:`` only
+        # renames the result once it is parsed.
         value_lst = getattr(test, "value_lst", []) or []
         if value_lst:
-            echoed = " ".join(f"$&{v.name}" for v in value_lst)
+            echoed = " ".join(f"$&{v.source}" for v in value_lst)
             inject_parts.append(f"echo MY_DATA:{echoed}")
 
         # setplot ensures wrdata pulls from the right vector store when
@@ -133,6 +160,28 @@ class NgspiceSimulator(BaseSimulator):
             netlist = _inject_capture(netlist, "\n".join(inject_parts))
 
         return netlist
+
+    def complete_deck(self, deck: str, signals: list[str]) -> str:
+        """Add a ``save`` for captured nets the deck's own ``save`` lines omit.
+
+        One ``save`` drops every other vector, and ``wrdata`` writes nothing at
+        all when one of its vectors is missing. A deck without any ``save``
+        records everything; a first one would do the opposite there. Only nets
+        the deck's own capture names count, so a deck exported from an older
+        run's template stays the one that ran.
+        """
+        saved = [w.lower() for w in _saved_vectors(deck)]
+        control = _RE_CONTROL.search(deck)
+        if not saved or control is None or _SAVE_ALL & set(saved):
+            return deck
+        have = {net_of(w) or w.strip('"') for w in saved}
+        nets = {n.lower(): s for s in signals
+                if (n := net_of(s)) and n.lower() not in have
+                and ngspice_vector(s) in deck}
+        if not nets:
+            return deck
+        line = "save " + " ".join(ngspice_vector(s) for s in nets.values())
+        return deck[:control.end()] + "\n" + line + deck[control.end():]
 
     def run(self, netlist: str, timeout_sec: float = 10, test=None,
             analysis_tab_paths: dict | None = None):

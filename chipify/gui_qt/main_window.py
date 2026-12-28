@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from chipify import __version__, app_config, settings
 from chipify import data_loader as _dl
+from chipify.buses import BusSettings
 from chipify.uikit.services import equation_service as _eq_svc
 from chipify.uikit.state import AppState
 from chipify.gui_qt import theme
@@ -116,13 +117,14 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.editor_tab = DatasheetEditorTab(self)
-        # The equations editor is embedded as the editor's third column; alias it
-        # so show_results() can report derived columns back to it.
+        # The equations editor is the editor's Equations tab; alias it so
+        # show_results() can report derived columns back to it.
         self.equations_tab = self.editor_tab.equations_panel
         self.measurements_tab = MeasurementsTab(self.app_state)
         self.histogram_tab = HistogramTab(self.app_state, self.plot_theme)
         self.analytics_tab = AnalyticsTab(self.app_state, self.plot_theme)
-        self.plots_tab = PlotsTab(self.app_state, self.plot_theme)
+        self.plots_tab = PlotsTab(self.app_state, self.plot_theme,
+                                  set_bus=self.set_bus)
         # The testbenches as xschem draws them: part of the datasheet, not of
         # the results, hence next to the editor. It runs xschem only when shown.
         self.schematic_tab = SchematicTab(self)
@@ -477,13 +479,25 @@ class MainWindow(QMainWindow):
         from chipify import report_service
 
         stim = self.app_state.current_stim
-        if stim is not None and not getattr(stim, "reports", None):
+        reports = getattr(stim, "reports", None)
+        # The results' own datasheet only, never the selector's fallback.
+        yaml_path = str(getattr(stim, "yaml_path", "") or "")
+        if stim is not None and yaml_path:
+            # The loaded stim keeps the block it was parsed with when the run
+            # was loaded; read it again so a block edited and saved since then
+            # (the Reports tab's "Generate now") is the one rendered.
+            try:
+                from chipify import util
+                reports = util.Stimuli(yaml_path).reports
+            except Exception as exc:  # noqa: BLE001 — fall back to the loaded block
+                log.warning("generate_reports: could not re-read %s: %s", yaml_path, exc)
+        if stim is not None and not reports:
             # Nothing configured: offer the one-click PDF rather than a dead end,
             # and point at where the configuration lives.
             choice = QMessageBox.question(
                 self, "Generate Reports",
                 "This datasheet declares no 'reports:' block.\n\n"
-                "Configure one with 'Reports…' in the Datasheet Editor.\n\n"
+                "Configure one in the Datasheet Editor's Reports tab.\n\n"
                 "Generate a PDF report now instead?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
             )
@@ -491,7 +505,7 @@ class MainWindow(QMainWindow):
                 return
             self._run_report_job(report_service.pdf_only_config())
             return
-        self._run_report_job()
+        self._run_report_job(reports)
 
     # ── Selectors ─────────────────────────────────────────────────────────────
 
@@ -612,6 +626,36 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001 — keep the old stim on parse errors
                 log.warning("reapply_equations: could not re-parse datasheet: %s", exc)
         self.show_results(df, stim, switch_tab=False)
+
+    def set_bus(self, key: str, own: BusSettings) -> bool:
+        """Store how the bus *key* is shown in the datasheet of the loaded run.
+
+        Saved at once, like an equation: the plots and reports read the file.
+        False, with a message, when that file is not the one in the editor.
+        """
+        title = "Bus display"
+        if self.app_state.simulation_active:
+            QMessageBox.information(
+                self, title, "Wait for the simulation to finish: the setting is "
+                "stored in the datasheet it is running.")
+            return False
+        ours = self.editor_tab.current_yaml_path
+        path = self._results_yaml_path()
+        if not (ours and path) or Path(ours).resolve() != Path(path).resolve():
+            QMessageBox.information(
+                self, title, "The setting is stored in the datasheet of the loaded "
+                f"run ({Path(path).name if path else 'unknown'}), which is not the "
+                "one open in the Datasheet Editor. Select it there first.")
+            return False
+        raw = self.editor_tab.current_document().get("buses")
+        entries = dict(raw) if isinstance(raw, dict) else {}
+        entries.pop(key, None)
+        if own.as_yaml():
+            entries[key] = own.as_yaml()
+        if not self.editor_tab.set_document_key("buses", entries or None):
+            return False
+        self.reapply_equations()
+        return True
 
     def show_error(self, message: str) -> None:
         """Surface a simulation error on the measurements tab."""

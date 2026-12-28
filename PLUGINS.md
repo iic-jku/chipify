@@ -57,12 +57,19 @@ Three plot modes ship as built-in PlotPlugins: `"QQ Plot (Normality)"`, `"ECDF +
 
 A plugin may declare `supports_param = True` to receive a measurement selector: the host then shows a measurement dropdown plus an "All measurements" checkbox, and calls `draw(..., param=<name>)` with the selected output column — or `param=None` when everything should be plotted (the built-in distribution plots work this way). Plugins without the attribute keep the plain `draw(fig, ax, valid_df, stim, theme=...)` call.
 
+A plugin may declare `supports_group = True` to be grouped by a swept input: the host shows its *Group by* selector and calls `draw(..., group=<column>)`, or `group=None` when ungrouped. Colour groups with `chipify.palette.category_color(i, n)` over the sorted group values (`chipify.data_loader.sort_group_values`) so they match every other grouped plot.
+
+A plugin may declare `supports_latex = True` and implement `export_latex(out_dir, name, valid_df, stim, **kwargs)`, returning `(csv_path, tex_path)`: the host then enables *TeX Export* for the mode, in the Analytics tab and the dashboard. It gets the rows `draw()` gets, plus `param=` / `group=` when the plugin declares those, and should raise `ValueError` with a message for the user when there is nothing to export. The built-in distribution plots compute their panels once and render them both with matplotlib and as pgfplots `groupplots` (`chipify/plot_plugins/distribution_plots.py`), so the figure and the file cannot disagree; the three are also the report types `qq`, `ecdf` and `yield_vs_spec`.
+
 ### Class attributes
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `name` | `str` | **Yes** | Label shown in the mode selector. Must be unique across all loaded plugins. A user plugin whose `name` matches a built-in mode overrides the built-in. |
 | `api_version` | `str` | No | Plugin API version. Default `"1"`. |
+| `supports_param` | `bool` | No | Receive the measurement selector as `param=`. Default `False`. |
+| `supports_group` | `bool` | No | Receive the *Group by* column as `group=`. Default `False`. |
+| `supports_latex` | `bool` | No | The plugin implements `export_latex()`. Default `False`. |
 
 ### Method
 
@@ -433,11 +440,12 @@ Unlike the GUI plugin types above, engines are discovered by the **engine regist
 | Method | Required | Description |
 |--------|----------|-------------|
 | `generate_test_template(test) -> str` | yes | Produce the Jinja2-ready netlist template for one testbench. Runs once per testbench in the main process, before the sweep. Xschem-based engines can call `chipify.engines.xschem.run_xschem(...)`. |
-| `run(netlist, timeout_sec=10, test=None, analysis_tab_paths=None) -> (output, error)` | yes | Execute one rendered netlist. Runs **inside a worker process**: no GUI access, no shared state. Return `("MY_DATA: <v0> <v1> …", None)` on success (values in `test.value_lst` order) or `(None, "<error>")` on failure. Respect `timeout_sec` and poll `chipify.engines.abort.is_aborted()` while the simulator runs. |
+| `run(netlist, timeout_sec=10, test=None, analysis_tab_paths=None) -> (output, error)` | yes | Execute one rendered netlist. Runs **inside a worker process**: no GUI access, no shared state. Return `("MY_DATA: <v0> <v1> …", None)` on success (values in `test.value_lst` order) or `(None, "<error>")` on failure. Ask the simulator for `Value.source` and `Analysis.sources`, the testbench's names; `Value.name` / `Analysis.signals` may be an alias the simulator does not know. Respect `timeout_sec` and poll `chipify.engines.abort.is_aborted()` while the simulator runs. |
 | `resolve_netlist_paths(netlist, test=None) -> str` | provided | Base-class helper: rewrite relative `.include`/`.inc`/`.lib` (and `include`/`ahdl_include`/`load`) paths to absolute, anchored on the testbench's own directory. Call it on the raw deck in `generate_test_template` — chipify runs the deck from the scratch dir, so relative paths would otherwise resolve there. Bare filenames are left alone (they come from `work/` staging). Raises `NetlistPathError` if a path doesn't exist next to the testbench; the orchestrator records that on `test.template_error`. Override to a no-op if your simulator has its own include search path. |
 | `stage_extra_files()` | no | Hook to mirror engine-specific support files (compact models, …) into the scratch dir before the sweep. |
 | `run_log_tail(n_lines=25) -> str` | no | Tail of the last run's simulator log, attached to analysis-capture failure notes. |
 | `capture_error(kind) -> str` | no | Why the last run wrote no tab file for analysis `kind` (for example a declared signal missing from the output). Replaces the generic note and the log tail in the capture-failure message. A missing tab fails that testbench's row with `CAPTURE_ERROR` either way. |
+| `complete_deck(deck, signals) -> str` | no | Make the rendered `deck` of one case record `signals`, the testbench's names of every captured signal, for example with an added `save` line. Called in the worker right before `run()` and for a netlist export; the default returns the deck unchanged. |
 
 Engines whose simulator writes SPICE-format `.raw` files can reuse `chipify.engines.rawfile.read_raw_file()` for waveform/scalar extraction (this is what the VACASK engine does).
 
@@ -653,10 +661,11 @@ Custom equations (from `settings.json` or `ExpressionPlugin`) append additional 
 | Attribute | Type | Description |
 |-----------|------|-------------|
 | `stim.params` | `dict[str, list]` | Parameter name → list of sweep values. |
+| `stim.design_params` | `list[str]` | The parameters marked `role: design`, in datasheet order (each combination of their values is a design point). |
 | `stim.tests` | `list[Test]` | One `Test` per testbench block in the YAML. |
 | `stim.tests[i].tb_path` | `str` | Testbench identifier (used as column prefix). |
-| `stim.tests[i].value_lst` | `list[Value]` | Measurement specs (`Value.name`, `Value.vmin`, `Value.vtyp`, `Value.vmax`). |
-| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac/noise, `.signals`). |
+| `stim.tests[i].value_lst` | `list[Value]` | Measurement specs (`Value.name`, `Value.vmin`, `Value.vtyp`, `Value.vmax`). `Value.name` is chipify's name for the result (its `alias:` when set, the result column); `Value.source` is the testbench's name for it. |
+| `stim.tests[i].analyses` | `list[Analysis]` | Declared signal captures (`.kind` ∈ transient/dc/ac/noise, `.signals` = chipify's names and CSV columns, `.sources` = the testbench's names). |
 | `stim.tests[i].measure` | `dict[str, str]` | `measure:` expressions from the YAML. |
 
 TabPlugins should prefer `context.specs()` over walking `stim` directly — it returns the same information as a stable, JSON-serializable dict.

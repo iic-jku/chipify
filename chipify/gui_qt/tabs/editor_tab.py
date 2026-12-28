@@ -2,24 +2,32 @@
 """
 editor_tab.py – Datasheet (YAML) editor: form view + raw view.
 
-Qt port of the legacy CustomTkinter "Datasheet Editor" tab. The form↔dict
-translation, the new-file template, and value formatting are reused unchanged
-from the framework-agnostic :mod:`chipify.uikit.services.yaml_editor_service`;
-the form's ``QLineEdit``\\ s are wrapped in a tiny ``.get()`` adapter so
-``sync_form_to_yaml`` (written for Tk ``StringVar``\\ s) works as-is. The custom
-``ChipifyDumper`` (inline lists, quoted strings) is reused from
-:mod:`chipify.uikit.widgets.yaml_dumper`.
+The form view is the description plus one tab per part of the datasheet:
+**Sweep Parameters** (role, type and fields per parameter, see
+:mod:`chipify.gui_qt.widgets.param_rows`), **Testbenches** (measurements and
+captured signals, each with an optional alias), **Equations** and **Reports**.
+Raw YAML replaces all of them with the text.
+
+The form↔dict translation, the new-file template, and value formatting are the
+framework-agnostic :mod:`chipify.uikit.services.yaml_editor_service`; the
+form's widgets are wrapped in tiny ``.get()`` adapters for
+``sync_form_to_yaml``. The custom ``ChipifyDumper`` (inline lists and parameter
+mappings, quoted strings) is :mod:`chipify.uikit.widgets.yaml_dumper`.
 
 Save preserves the file's comments/formatting when the form did not change the
-data (it re-saves the original text); otherwise it dumps the edited dict.
+data (it re-saves the original text); otherwise it dumps the edited dict. For
+that, every part of the form hands back what it loaded until it is edited.
 """
 from __future__ import annotations
 
 import copy
 import logging
+import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -34,6 +42,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -41,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from chipify import settings
 from chipify.analyses import SCHEMA_KEY_TO_CLASS
+from chipify.uikit.services import net_probe as _probe
 from chipify.uikit.services import yaml_editor_service as _ye
 from chipify.uikit.widgets.yaml_dumper import ChipifyDumper, QuotedString, register
 from chipify.gui_qt.widgets.helpers import autoclose_combo, deferred
@@ -57,6 +67,11 @@ _ANALYSIS_ROWS = (
     ("noise_signals", "Noise",
      "e.g.  onoise_spectrum, inoise_spectrum (VACASK: onoise, n(r1))"),
 )
+#: Placeholder of a captured signal's field, per analysis.
+_SIGNAL_PLACEHOLDERS = {key: placeholder for key, _label, placeholder in _ANALYSIS_ROWS}
+_ALIAS_TIP = (
+    "Optional: the name chipify gives this result (columns, specs, equations, "
+    "plots, reports). Empty: the testbench's name.")
 #: A view snapshot that equals nothing, so an editor without one counts as unsaved.
 _UNKNOWN = object()
 
@@ -86,6 +101,16 @@ class _ComboVar:
         return "" if txt == self._default else txt
 
 
+class _ComboDataVar:
+    """``.get()`` adapter returning a QComboBox's current item data."""
+
+    def __init__(self, widget: QComboBox) -> None:
+        self._w = widget
+
+    def get(self):
+        return self._w.currentData()
+
+
 def _clear_layout(layout) -> None:
     while layout.count():
         item = layout.takeAt(0)
@@ -111,6 +136,8 @@ class DatasheetEditorTab(QWidget):
         self.param_key: str = "params"
         self.test_key: str = "tests"
         self.param_vars: list[dict] = []
+        #: The Sweep Parameters tab's rows (param_rows.ParamRow), in order.
+        self.param_rows: list = []
         self.test_vars: list[dict] = []
         #: What the visible view held when it last matched the file (see
         #: _mark_clean); has_unsaved_changes compares against it.
@@ -140,38 +167,24 @@ class DatasheetEditorTab(QWidget):
         self.btn_new = QPushButton("New…")
         self.btn_new.clicked.connect(self._action_new)
         top.addWidget(self.btn_new)
-        self.btn_reports = QPushButton("Reports…")
-        self.btn_reports.setToolTip(
-            "Choose which plots and reports this datasheet generates.")
-        self.btn_reports.clicked.connect(self._action_reports)
-        top.addWidget(self.btn_reports)
         self.btn_save = QPushButton("Save Datasheet")
         self.btn_save.setObjectName("Accent")
         self.btn_save.clicked.connect(self._save)
         top.addWidget(self.btn_save)
         root.addLayout(top)
 
-        # Body: datasheet (form/raw stack) on the left, equations on the right.
-        # In Form view this reads as three columns: parameters · testbenches ·
-        # equations. (Equations live in settings.json, not the datasheet, so the
-        # panel stays visible in Raw view too.)
-        body = QHBoxLayout()
-        body.setSpacing(10)
+        # Form view: the description and one tab per part of the datasheet.
+        # Raw YAML replaces the whole form, equations and reports included,
+        # since the text holds them too.
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_form_page())   # index 0 = Form
         self.stack.addWidget(self._build_raw_page())     # index 1 = Raw
-        body.addWidget(self.stack, stretch=2)
-
-        from chipify.gui_qt.tabs.equations_tab import EquationsTab
-        self.equations_panel = EquationsTab(self)
-        body.addWidget(self.equations_panel, stretch=1)
-        root.addLayout(body, stretch=1)
+        root.addWidget(self.stack, stretch=1)
 
     def _build_form_page(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        page = QVBoxLayout(host)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
         desc_row = QHBoxLayout()
         lbl_d = QLabel("DESCRIPTION")
         lbl_d.setObjectName("Heading")
@@ -180,45 +193,68 @@ class DatasheetEditorTab(QWidget):
         self.desc_edit.setPlaceholderText(
             "One line, shown on the report cover and the batch report's summary")
         desc_row.addWidget(self.desc_edit, stretch=1)
-        page.addLayout(desc_row)
-        cols = QHBoxLayout()
-        cols.setSpacing(10)
-        page.addLayout(cols, stretch=1)
+        layout.addLayout(desc_row)
 
-        # Left: parameters
-        left = QVBoxLayout()
-        phdr = QHBoxLayout()
-        lbl_p = QLabel("SWEEP PARAMETERS")
-        lbl_p.setObjectName("Heading")
-        phdr.addWidget(lbl_p)
-        phdr.addStretch(1)
-        btn_add_p = QPushButton("+ Add")
-        btn_add_p.clicked.connect(self._action_add_param)
-        phdr.addWidget(btn_add_p)
-        left.addLayout(phdr)
-        self._param_box = QVBoxLayout()
-        self._param_box.addStretch(1)
-        left.addLayout(self._param_box, stretch=1)
-        cols.addLayout(left, stretch=1)
+        from chipify.gui_qt.tabs.equations_tab import EquationsTab
+        from chipify.gui_qt.widgets.reports_panel import ReportsPanel
+        self.sections = QTabWidget()
+        self.sections.addTab(self._build_params_page(), "Sweep Parameters")
+        self.sections.addTab(self._build_tests_page(), "Testbenches")
+        self.equations_panel = EquationsTab(self)
+        self.sections.addTab(self.equations_panel, "Equations")
+        self.reports_panel = ReportsPanel(self, self._window.app_state)
+        self.sections.addTab(self.reports_panel, "Reports")
+        self.sections.currentChanged.connect(self._on_section_changed)
+        layout.addWidget(self.sections, stretch=1)
+        return page
 
-        # Right: testbenches
-        right = QVBoxLayout()
-        thdr = QHBoxLayout()
-        lbl_t = QLabel("TESTBENCHES")
-        lbl_t.setObjectName("Heading")
-        thdr.addWidget(lbl_t)
-        thdr.addStretch(1)
-        btn_add_t = QPushButton("+ Add Testbench")
-        btn_add_t.clicked.connect(self._action_add_test)
-        thdr.addWidget(btn_add_t)
-        right.addLayout(thdr)
-        self._tests_box = QVBoxLayout()
-        self._tests_box.addStretch(1)
-        right.addLayout(self._tests_box, stretch=1)
-        cols.addLayout(right, stretch=1)
-
+    @staticmethod
+    def _scrolled(host: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
         scroll.setWidget(host)
         return scroll
+
+    def _build_params_page(self) -> QWidget:
+        host = QWidget()
+        page = QVBoxLayout(host)
+        hdr = QHBoxLayout()
+        lbl_p = QLabel("SWEEP PARAMETERS")
+        lbl_p.setObjectName("Heading")
+        hdr.addWidget(lbl_p)
+        hint = QLabel("Every combination of the values is one simulation case.")
+        hint.setObjectName("Muted")
+        hdr.addWidget(hint)
+        hdr.addStretch(1)
+        btn_add_p = QPushButton("+ Add Parameter")
+        btn_add_p.clicked.connect(self._action_add_param)
+        hdr.addWidget(btn_add_p)
+        page.addLayout(hdr)
+        self._param_box = QVBoxLayout()
+        page.addLayout(self._param_box)
+        self.case_count_label = QLabel()
+        self.case_count_label.setObjectName("Muted")
+        self.case_count_label.setWordWrap(True)
+        page.addWidget(self.case_count_label)
+        page.addStretch(1)
+        return self._scrolled(host)
+
+    def _build_tests_page(self) -> QWidget:
+        host = QWidget()
+        page = QVBoxLayout(host)
+        hdr = QHBoxLayout()
+        lbl_t = QLabel("TESTBENCHES")
+        lbl_t.setObjectName("Heading")
+        hdr.addWidget(lbl_t)
+        hdr.addStretch(1)
+        btn_add_t = QPushButton("+ Add Testbench")
+        btn_add_t.clicked.connect(self._action_add_test)
+        hdr.addWidget(btn_add_t)
+        page.addLayout(hdr)
+        self._tests_box = QVBoxLayout()
+        page.addLayout(self._tests_box)
+        page.addStretch(1)
+        return self._scrolled(host)
 
     def _build_raw_page(self) -> QWidget:
         self.raw_editor = QPlainTextEdit()
@@ -241,6 +277,7 @@ class DatasheetEditorTab(QWidget):
             self.raw_editor.setPlainText("")
             self._build_form()
             self.equations_panel.reload()
+            self.reports_panel.reload()
             return
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -257,6 +294,7 @@ class DatasheetEditorTab(QWidget):
         self.raw_editor.setPlainText(raw)
         self._build_form()
         self.equations_panel.reload()
+        self.reports_panel.reload()
         self._mark_clean()
 
     # ── Form build ────────────────────────────────────────────────────────────
@@ -265,13 +303,13 @@ class DatasheetEditorTab(QWidget):
         _clear_layout(self._param_box)
         _clear_layout(self._tests_box)
         self.param_vars = []
+        self.param_rows = []
         self.test_vars = []
         self.param_key, params = _ye.get_params_dict(self.current_yaml_data)
         self.test_key, tests = _ye.get_tests_dict(self.current_yaml_data)
         self.desc_edit.setText(_ye.description_text(self.current_yaml_data))
 
         self._param_box.addWidget(self._build_param_card(params))
-        self._param_box.addStretch(1)
 
         if tests:
             for t_idx, (tb_name, tb_data) in enumerate(tests.items()):
@@ -282,35 +320,61 @@ class DatasheetEditorTab(QWidget):
             empty = QLabel("No testbenches yet — click  + Add Testbench")
             empty.setObjectName("Muted")
             self._tests_box.addWidget(empty)
-        self._tests_box.addStretch(1)
 
     def _build_param_card(self, params: dict) -> QFrame:
+        """One grid row per parameter, so the columns line up across rows."""
+        from chipify.gui_qt.widgets.param_rows import ParamRow
+
         card = QFrame()
         card.setObjectName("Card")
         grid = QGridLayout(card)
-        grid.addWidget(QLabel("Name"), 0, 0)
-        grid.addWidget(QLabel("Values  (list or range DSL)"), 0, 1)
-        r = 1
-        for name, val in (params or {}).items():
-            if isinstance(val, list):
-                val_str = ", ".join(_ye.gui_repr_param(x) for x in val)
-            else:
-                val_str = _ye.gui_repr_param(val)
-            key_e = QLineEdit(str(name))
-            val_e = QLineEdit(val_str)
-            val_e.setPlaceholderText("1.5, 2.0  or  range(10)")
-            delbtn = self._del_button(lambda _=False, i=r - 1: self._action_del_param(i))
-            grid.addWidget(key_e, r, 0)
-            grid.addWidget(val_e, r, 1)
-            grid.addWidget(delbtn, r, 2)
-            self.param_vars.append({"key": _Var(key_e), "val": _Var(val_e)})
-            r += 1
-        if r == 1:
-            hint = QLabel("No parameters yet — click  + Add")
+        for col, txt in enumerate(("Name", "Role", "Type", "Values", "Sweeps")):
+            lbl = QLabel(txt)
+            lbl.setObjectName("Muted")
+            grid.addWidget(lbl, 0, col)
+        self.param_rows = []
+        top = Qt.AlignTop
+        for i, (name, raw) in enumerate((params or {}).items()):
+            row = ParamRow(str(name), raw, on_change=self._update_case_count)
+            row.delete_button.clicked.connect(
+                lambda _=False, idx=i: self._action_del_param(idx))
+            r = i + 1
+            grid.addWidget(row.name_edit, r, 0, top)
+            grid.addWidget(row.role_combo, r, 1, top)
+            grid.addWidget(row.type_combo, r, 2, top)
+            grid.addWidget(row.fields, r, 3)
+            grid.addWidget(row.count_label, r, 4, top)
+            grid.addWidget(row.delete_button, r, 5, top)
+            self.param_rows.append(row)
+            self.param_vars.append({"key": _Var(row.name_edit), "value": row})
+        if not params:
+            hint = QLabel("No parameters yet — click  + Add Parameter")
             hint.setObjectName("Muted")
-            grid.addWidget(hint, 1, 0, 1, 3)
-        grid.setColumnStretch(1, 1)
+            grid.addWidget(hint, 1, 0, 1, 5)
+        grid.setColumnStretch(3, 1)
+        self._update_case_count()
         return card
+
+    def _update_case_count(self) -> None:
+        """The footer under the parameters: how many cases the sweep makes."""
+        counts: list[tuple[str, int]] = []
+        for row in self.param_rows:
+            values, _error = row.expand()
+            if values is None:
+                self.case_count_label.setText(
+                    "Fix the parameters marked ⚠ to see the number of cases.")
+                return
+            counts.append((row.name() or "?", len(values)))
+        if not counts:
+            self.case_count_label.setText("No parameters: one case.")
+            return
+        total = math.prod(n for _, n in counts)
+        noun = "case" if total == 1 else "cases"
+        if len(counts) == 1:
+            self.case_count_label.setText(f"{total:,} {noun}")
+        else:
+            parts = " × ".join(f"{name} {n}" for name, n in counts)
+            self.case_count_label.setText(f"{total:,} {noun} = {parts}")
 
     def _build_test_card(self, t_idx: int, tb_name: str, tb_data: dict) -> QFrame:
         card = QFrame()
@@ -357,8 +421,18 @@ class DatasheetEditorTab(QWidget):
         hdr.addWidget(del_t)
         v.addLayout(hdr)
 
+        meas_hdr = QHBoxLayout()
+        meas_lbl = QLabel("MEASUREMENTS")
+        meas_lbl.setObjectName("Muted")
+        meas_hdr.addWidget(meas_lbl)
+        meas_hdr.addStretch(1)
+        add_v = QPushButton("+ Add Measurement")
+        add_v.clicked.connect(lambda _=False, i=t_idx: self._action_add_value(i))
+        meas_hdr.addWidget(add_v)
+        v.addLayout(meas_hdr)
+
         grid = QGridLayout()
-        for col, txt in enumerate(("Measurement", "Min", "Typ", "Max", "Unit")):
+        for col, txt in enumerate(("Measurement", "Alias", "Min", "Typ", "Max", "Unit")):
             lbl = QLabel(txt)
             lbl.setObjectName("Muted")
             grid.addWidget(lbl, 0, col)
@@ -370,25 +444,29 @@ class DatasheetEditorTab(QWidget):
             if not isinstance(v_data, dict):
                 v_data = {}
             name_v = QLineEdit(str(v_name))
+            name_v.setToolTip("The testbench's name for the value (the vector it measures).")
+            alias_v = QLineEdit(str(v_data.get("alias") or ""))
+            alias_v.setPlaceholderText("as in the testbench")
+            alias_v.setToolTip(_ALIAS_TIP)
             min_v = QLineEdit(_ye.fmt_bound(v_data.get("vmin", v_data.get("min", ""))))
             typ_v = QLineEdit(_ye.fmt_bound(v_data.get("vtyp", v_data.get("typ", ""))))
             max_v = QLineEdit(_ye.fmt_bound(v_data.get("vmax", v_data.get("max", ""))))
             unit_v = QLineEdit(str(v_data.get("unit", v_data.get("units", "")) or ""))
             unit_v.setPlaceholderText("V, Hz…")
-            for w in (min_v, typ_v, max_v):
-                w.setFixedWidth(80)
-            unit_v.setFixedWidth(60)
+            # Wide enough for a full bound such as -1.2345e-12 (fixed 80 px
+            # fields cut such values off), measured in the field's own font,
+            # which the theme's stylesheet sets when the field is polished.
+            for w, sample in ((min_v, "-1.2345e-12"), (typ_v, "-1.2345e-12"),
+                              (max_v, "-1.2345e-12"), (unit_v, "mV/√Hz")):
+                w.ensurePolished()
+                w.setMinimumWidth(w.fontMetrics().horizontalAdvance(sample) + 24)
             delv = self._del_button(
                 lambda _=False, t=t_idx, n=v_name: self._action_del_value(t, n)
             )
-            grid.addWidget(name_v, row_i, 0)
-            grid.addWidget(min_v, row_i, 1)
-            grid.addWidget(typ_v, row_i, 2)
-            grid.addWidget(max_v, row_i, 3)
-            grid.addWidget(unit_v, row_i, 4)
-            grid.addWidget(delv, row_i, 5)
+            for col, w in enumerate((name_v, alias_v, min_v, typ_v, max_v, unit_v, delv)):
+                grid.addWidget(w, row_i, col)
             test_val_vars.append({
-                "name": _Var(name_v), "vmin": _Var(min_v),
+                "name": _Var(name_v), "alias": _Var(alias_v), "vmin": _Var(min_v),
                 "vmax": _Var(max_v), "vtyp": _Var(typ_v),
                 "unit": _Var(unit_v),
                 "orig_name": str(v_name),
@@ -397,41 +475,93 @@ class DatasheetEditorTab(QWidget):
         if row_i == 1:
             none_lbl = QLabel("No measurements yet")
             none_lbl.setObjectName("Muted")
-            grid.addWidget(none_lbl, 1, 0, 1, 5)
-        grid.setColumnStretch(6, 1)
+            grid.addWidget(none_lbl, 1, 0, 1, 6)
+        for col, stretch in enumerate((3, 2, 1, 1, 1, 1)):
+            grid.setColumnStretch(col, stretch)
         v.addLayout(grid)
 
-        add_v = QPushButton("+ Add Measurement")
-        add_v.clicked.connect(lambda _=False, i=t_idx: self._action_add_value(i))
-        v.addWidget(add_v)
-
+        sig_hdr = QHBoxLayout()
         cap = QLabel("CAPTURED SIGNALS")
         cap.setObjectName("Muted")
-        v.addWidget(cap)
-        analysis_vars: dict = {}
-        for yaml_key, label, placeholder in _ANALYSIS_ROWS:
-            existing = tb_data.get(yaml_key, [])
-            initial = ", ".join(str(s) for s in existing) if isinstance(existing, list) else str(existing)
-            row = QHBoxLayout()
-            lab = QLabel(label)
-            lab.setObjectName("Muted")
-            lab.setFixedWidth(70)
-            row.addWidget(lab)
-            edit = QLineEdit(initial)
-            edit.setPlaceholderText(placeholder)
-            row.addWidget(edit, stretch=1)
-            v.addLayout(row)
-            analysis_vars[yaml_key] = _Var(edit)
+        sig_hdr.addWidget(cap)
+        sig_hdr.addStretch(1)
+        add_s = QPushButton("+ Add Signal")
+        sig_hdr.addWidget(add_s)
+        v.addLayout(sig_hdr)
+        sig_grid = QGridLayout()
+        for col, txt in enumerate(("Type", "Signal", "Alias")):
+            lbl = QLabel(txt)
+            lbl.setObjectName("Muted")
+            sig_grid.addWidget(lbl, 0, col)
+        sig_grid.setColumnStretch(1, 3)
+        sig_grid.setColumnStretch(2, 2)
+        signal_rows: list[dict] = []
+        for yaml_key, _label, _placeholder in _ANALYSIS_ROWS:
+            existing = tb_data.get(yaml_key)
+            if existing is None:
+                continue
+            for entry in existing if isinstance(existing, list) else [existing]:
+                if isinstance(entry, dict):
+                    signal = str(entry.get("signal") or "")
+                    alias = str(entry.get("alias") or "")
+                else:
+                    signal, alias = str(entry), ""
+                self._add_signal_row(sig_grid, signal_rows, yaml_key, signal, alias)
+        add_s.clicked.connect(
+            lambda _=False, g=sig_grid, rows=signal_rows:
+                self._add_signal_row(g, rows, "transient_signals", "", "", focus=True))
+        v.addLayout(sig_grid)
 
         self.test_vars.append({
             "tb_name": _Var(name_e),
             "engine": _ComboVar(engine_combo),
             "source": _ComboVar(source_combo),
             "values": test_val_vars,
-            "tran_signals": analysis_vars["transient_signals"],
-            "analysis_signals": analysis_vars,
+            "signal_rows": signal_rows,
         })
         return card
+
+    def _add_signal_row(self, grid: QGridLayout, rows: list[dict], kind: str,
+                        signal: str, alias: str, focus: bool = False) -> None:
+        """Append one captured signal (analysis, testbench name, alias) to a card.
+
+        Added and removed in place, without rebuilding the form: an empty row
+        is written nowhere, so a rebuild would drop it before it is filled.
+        """
+        type_combo = autoclose_combo(QComboBox())
+        for key, label, _placeholder in _ANALYSIS_ROWS:
+            type_combo.addItem(label, key)
+        type_combo.setCurrentIndex(max(0, type_combo.findData(kind)))
+        type_combo.setToolTip("The analysis whose waveforms this signal is captured from.")
+        sig_e = QLineEdit(signal)
+        sig_e.setToolTip("The signal as the testbench names it.")
+        alias_e = QLineEdit(alias)
+        alias_e.setPlaceholderText("as in the testbench")
+        alias_e.setToolTip(_ALIAS_TIP)
+
+        def show_placeholder(*_a) -> None:
+            sig_e.setPlaceholderText(_SIGNAL_PLACEHOLDERS.get(type_combo.currentData(), ""))
+
+        show_placeholder()
+        type_combo.currentIndexChanged.connect(show_placeholder)
+        row = {"kind": _ComboDataVar(type_combo), "signal": _Var(sig_e),
+               "alias": _Var(alias_e)}
+        widgets = [type_combo, sig_e, alias_e]
+
+        def remove(_checked: bool = False) -> None:
+            for w in widgets:
+                grid.removeWidget(w)
+                w.deleteLater()
+            rows.remove(row)
+
+        row["delete_button"] = self._del_button(remove)
+        widgets.append(row["delete_button"])
+        r = grid.rowCount()
+        for col, w in enumerate(widgets):
+            grid.addWidget(w, r, col)
+        rows.append(row)
+        if focus:
+            sig_e.setFocus()
 
     def _del_button(self, slot) -> QToolButton:
         btn = QToolButton()
@@ -453,7 +583,13 @@ class DatasheetEditorTab(QWidget):
 
     def _action_add_param(self) -> None:
         self._sync_to_state()
-        self.current_yaml_data.setdefault(self.param_key, {})["new_param"] = [1, 2]
+        params = self.current_yaml_data.setdefault(self.param_key, {})
+        # A free name: a second "new_param" replaced the first one.
+        name, n = "new_param", 1
+        while name in params:
+            name = f"new_param_{n}"
+            n += 1
+        params[name] = [1, 2]
         self._build_form()
 
     def _action_del_param(self, idx: int) -> None:
@@ -512,6 +648,9 @@ class DatasheetEditorTab(QWidget):
                 self.mode_combo.blockSignals(False)
                 return
             self._build_form()
+            # The raw text may have changed equations: or reports: too.
+            self.equations_panel.reload()
+            self.reports_panel.reload()
             self.stack.setCurrentIndex(0)
         else:
             self._sync_to_state()
@@ -520,6 +659,12 @@ class DatasheetEditorTab(QWidget):
             self.stack.setCurrentIndex(1)
         if was_clean:
             self._mark_clean()
+
+    def _on_section_changed(self, index: int) -> None:
+        # The Reports tab offers the names the other tabs define, so a
+        # measurement or alias added a moment ago is listed.
+        if self.sections.widget(index) is self.reports_panel:
+            self.reports_panel.refresh_choices()
 
     def _raw_matches_state(self) -> bool:
         try:
@@ -578,19 +723,6 @@ class DatasheetEditorTab(QWidget):
         text = self.raw_editor.toPlainText()
         yaml.safe_load(text)  # validate — raises on malformed YAML
         return text
-
-    def _action_reports(self) -> None:
-        """Open the Reports dialog for the loaded datasheet."""
-        from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
-
-        if not self.current_yaml_path:
-            QMessageBox.warning(self, "Reports", "No datasheet selected.")
-            return
-        # The dialog edits current_yaml_data and persists via set_document_key,
-        # which syncs the active view first — so pick up pending edits now.
-        if self.mode_combo.currentText() == "Form View":
-            self._sync_to_state()
-        ReportsDialog(self, self._window.app_state, self).exec()
 
     def _save(self) -> bool:
         """Write the editor's state to the datasheet; False when nothing was saved."""
@@ -727,6 +859,36 @@ class DatasheetEditorTab(QWidget):
             self._build_form()  # reflect any raw-synced changes
         self._mark_clean()
         self._window.set_status("Datasheet saved.", "#2ecc71")
+        return True
+
+    def set_signals(self, testbench: str, kind: str, nets: Sequence[str],
+                    on: bool) -> bool:
+        """Add or remove *nets* in the signals *testbench* captures.
+
+        The change stays unsaved, like a typed one; Run saves it. In Raw view
+        the text is written anew from the data, as :meth:`set_document_key`
+        does, so its comments are lost; text that is not valid YAML is left
+        alone. True when the document changed.
+        """
+        raw = self.stack.currentIndex() == 1
+        if raw:
+            try:
+                data = yaml.safe_load(self.raw_editor.toPlainText())
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.critical(self, "YAML Error",
+                                     f"Raw view has invalid YAML:\n{exc}")
+                return False
+            self.current_yaml_data = data if isinstance(data, dict) else {}
+        else:
+            self._sync_to_state()
+        # A list, not a generator: any() would stop at the first change.
+        if not any([_probe.set_signal(self.current_yaml_data, testbench, kind, net, on)
+                    for net in nets]):
+            return False
+        if raw:
+            self.raw_editor.setPlainText(self._dump())
+        else:
+            self._build_form()
         return True
 
     def window_reapply_equations(self) -> None:

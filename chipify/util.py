@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import yaml
+
+if TYPE_CHECKING:
+    from chipify.buses import BusSettings
 
 
 class Stimuli:
@@ -33,6 +36,9 @@ class Stimuli:
         # when the run started, not as it reads after later edits.
         self.source_bytes: bytes = b""
         self.params: dict[str, Any] = {}
+        # The parameters marked ``role: design``, in datasheet order. Every
+        # combination of their values is one design point, with its own yield.
+        self.design_params: list[str] = []
         self.tests: list[Test] = []
         # One-line ``description:`` — report cover and batch summary page.
         self.description: str = ""
@@ -40,6 +46,9 @@ class Stimuli:
         # ``transient_equations:`` blocks, as [{"name", "expr"}] dicts.
         self.equations: list[dict[str, str]] = []
         self.transient_equations: list[dict[str, str]] = []
+        # How stacked plots show a bus or a signal (top-level ``buses:``), by
+        # the bus's name without its numbers.
+        self.buses: dict[str, "BusSettings"] = {}
         # Datasheet's top-level ``reports:`` block — which figures and reports
         # a run should produce. Empty unless the datasheet declares one.
         from chipify.reports import ReportsConfig  # local: avoid a cycle
@@ -67,10 +76,12 @@ class Stimuli:
             raise ValueError(f"Datasheet {file_path!r} schema error: {exc}") from exc
 
         self.params = validated.params
+        self.design_params = list(getattr(validated, "design_params", []))
         self.tests = validated.tests
         self.description = getattr(validated, "description", "")
         self.equations = getattr(validated, "equations", [])
         self.transient_equations = getattr(validated, "transient_equations", [])
+        self.buses = getattr(validated, "buses", {})
         self.reports = getattr(validated, "reports", self.reports)
 
     def addTest(self, test: "Test") -> None:
@@ -125,8 +136,15 @@ class Value:
         vmax: float | None,
         vtyp: float | None,
         unit: str | None = None,
+        source: str | None = None,
     ) -> None:
+        # chipify's name for the result: its column, the name specs, equations,
+        # reports and plots use. The datasheet's ``alias:`` when one is set.
         self.name = name
+        # The testbench's name for it: the vector ngspice echoes, the .raw
+        # name VACASK looks up. Only the engines read it; equal to ``name``
+        # unless an alias renames the result.
+        self.source: str = source or name
         self.vmin = vmin
         self.vmax = vmax
         self.vtyp = vtyp

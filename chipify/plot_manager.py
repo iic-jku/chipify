@@ -6,19 +6,19 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.artist import Artist
+from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.markers import MarkerStyle
+from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
+from chipify import buses as _buses
 from chipify import data_loader as _dl
+from chipify import plot_data
 from chipify import settings
-from chipify.bode import continuous_phase
 from chipify.overlay_style import FAIL_HEX, OverlayStyle
 from chipify.palette import category_color
 
 log = logging.getLogger("chipify.plot_manager")
-
-#: Numeric result columns that are bookkeeping, not data — never plotted as
-#: correlation inputs (run_id is an index; the duration lives on one row only).
-_NON_DATA_COLS = frozenset({"run_id", "simulation_duration_s_total"})
 
 # NOTE: ``scipy.stats`` (~0.8s to import, and it drags in ``scipy.spatial``) is
 # imported lazily inside ``draw_histogram`` — the only consumer — so it stays off
@@ -68,11 +68,6 @@ def _resolve_theme(theme: dict | None, bg_color: str | None = None) -> dict:
     return base
 
 
-#: Which measurement columns each advanced mode actually plots. Modes absent
-#: from this map plot no single measurement (a yield matrix, a correlation
-#: heatmap, a fail breakdown, an all-measurements plugin grid) and so must keep
-#: every run: scoping them to one measurement would throw away the very rows
-#: they exist to summarise.
 def param_plugin_modes() -> set[str]:
     """Names of plot plugins that take a measurement selector (supports_param).
 
@@ -85,6 +80,29 @@ def param_plugin_modes() -> set[str]:
                 if getattr(cls, "supports_param", False)}
     except Exception:  # noqa: BLE001
         return set()
+
+
+#: Analytics modes that colour by a swept input ("Group by").
+GROUPED_ADV_MODES = ("Scatter Plot", "Sensitivity (Tornado)")
+
+
+def mode_supports_group(mode: str) -> bool:
+    """True when Analytics *mode* offers grouping by a swept input.
+
+    The scatter and the tornado, plus plot plugins declaring
+    ``supports_group``. The yield matrix, the correlation heatmap and the fail
+    pie do not group: their axes or their single pie already are the grouping
+    (evaluated per plot type when the grouping rule was set). One answer for
+    the Analytics tab and the dashboard cell.
+    """
+    if mode in GROUPED_ADV_MODES:
+        return True
+    try:
+        from chipify.plugin_loader import get_plot_plugins
+        return any(cls.name == mode and getattr(cls, "supports_group", False)
+                   for cls in get_plot_plugins())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def xy_axis_options(mode, df, stim, derived_cols=()) -> list[str]:
@@ -100,15 +118,7 @@ def xy_axis_options(mode, df, stim, derived_cols=()) -> list[str]:
     return _dl.scatter_axis_columns(df, stim, derived_cols)
 
 
-def _adv_plot_columns(mode, x_col, y_col, target, plugin_param):
-    """Measurement columns whose usability constrains the rows for *mode*."""
-    if mode == "Scatter Plot":
-        return [x_col, y_col]
-    if mode == "Sensitivity (Tornado)":
-        return [target]
-    if plugin_param:          # a plot plugin showing one selected measurement
-        return [plugin_param]
-    return []
+_adv_plot_columns = plot_data.adv_plot_columns
 
 
 _FAIL_COLOR = FAIL_HEX
@@ -132,15 +142,59 @@ class _OverlayStyle(OverlayStyle):
     """
 
     def __init__(self, signals, run_ids, group_map=None, group_label="",
-                 pass_map=None):
+                 pass_map=None, bits=False):
         super().__init__(signals, run_ids, group_map=group_map,
                          group_label=group_label, pass_map=pass_map,
-                         shade=plt.cm.viridis)
+                         shade=plt.cm.viridis, bits=bits)
 
-    def legend_handles(self) -> list:
+    def legend_handles(self, roles=()) -> list:
+        """The handles, or only those whose colour key has one of *roles*."""
         return [Line2D([0], [0], color=self.resolve(key), linewidth=1.5,
                        linestyle=ls, label=label)
-                for key, ls, label in self.legend_entries()]
+                for key, ls, label in self.legend_entries()
+                if not roles or key[0] in roles]
+
+
+class _ValueTexts(Artist):
+    """The texts in the value boxes of a stacked plot's digital block.
+
+    Chosen and placed while drawing, so they fit after every zoom and resize
+    and in an export at another resolution.
+    """
+
+    _SIZE = 8.0
+
+    def __init__(self, ax, texts, x_scale: float, color) -> None:
+        super().__init__()
+        self._texts = [_buses.ValueText(t.pane, t.x0 * x_scale, t.x1 * x_scale, t.y, t.text)
+                       for t in texts]
+        self._color = color
+        self._font = FontProperties(size=self._SIZE)
+        #: What the last draw showed, for tests.
+        self.shown: list[str] = []
+        self.set_in_layout(False)
+        self.set_zorder(4)
+        ax.add_artist(self)
+
+    def draw(self, renderer) -> None:
+        ax = self.axes
+        if not self.get_visible() or ax is None:
+            return
+        _w, h, d = renderer.get_text_width_height_descent("0F", self._font, False)
+        fits = _buses.fitting_texts(self._texts, ax.get_xlim(), ax.bbox.width, _w / 2)
+        gc = renderer.new_gc()
+        gc.set_foreground(self._color)
+        gc.set_clip_rectangle(ax.bbox)
+        flip = renderer.get_canvas_width_height()[1] if renderer.flipy() else None
+        self.shown = [t for _x, _y, t in fits]
+        for x, y, text in fits:
+            px, py = ax.transData.transform((x, y))
+            w = renderer.get_text_width_height_descent(text, self._font, False)[0]
+            py = py - h / 2 + d
+            renderer.draw_text(gc, px - w / 2, py if flip is None else flip - py,
+                               text, self._font, 0)
+        gc.restore()
+        self.stale = False
 
 
 class PlotManager:
@@ -294,14 +348,8 @@ class PlotManager:
             except Exception as e:
                 log.warning("Could not overlay comparison run %r: %s", comp_run, e)
 
-        spec_min, spec_max = None, None
-        if current_stim:
-            for t in current_stim.tests:
-                for v in t.value_lst:
-                    if v.name == param:
-                        spec_min = getattr(v, 'vmin', getattr(v, 'min', None))
-                        spec_max = getattr(v, 'vmax', getattr(v, 'max', None))
-                        
+        spec_min, spec_max = _dl.spec_limits(current_stim, param)
+
         if spec_min is not None: ax.axvline(spec_min, color='#e74c3c', linestyle='dashed', linewidth=2, label=f'Min Spec ({spec_min:.4g})')
         if spec_max is not None: ax.axvline(spec_max, color='#e74c3c', linestyle='dashed', linewidth=2, label=f'Max Spec ({spec_max:.4g})')
 
@@ -322,9 +370,9 @@ class PlotManager:
 
     @staticmethod
     def draw_adv_plot(fig, ax_dummy, canvas, df, current_stim, mode, x_col, y_col, target, bg_color="#2b2b2b", theme=None, plugin_param=None, group_col=None):
-        """Draw one Analytics mode. *group_col* colours the scatter's points
-        by that column's value (a swept input such as ``temp``); the other
-        modes ignore it."""
+        """Draw one Analytics mode. *group_col* colours the scatter's points,
+        the tornado's bars and a group-aware plugin's curves by that column's
+        value (a swept input such as ``temp``); the other modes ignore it."""
 
         # Full frame in, scoped here per mode (see _adv_plot_columns) so one
         # broken testbench costs only its own curves.
@@ -411,20 +459,15 @@ class PlotManager:
                 t.set_color(th["legend_text"])
 
         elif mode == "Corner Yield Matrix":
-            if x_col not in valid_df.columns or y_col not in valid_df.columns: return None, None
-            if len(valid_df[x_col].unique()) > 50 or len(valid_df[y_col].unique()) > 50:
-                ax.text(0.5, 0.5, "Too many X/Y values!\nPlease pick discrete sweep parameters.", color=fg, ha='center', va='center')
+            try:
+                matrix = plot_data.corner_yield(valid_df, x_col, y_col)
+            except plot_data.TooManyValues as exc:
+                ax.text(0.5, 0.5, str(exc), color=fg, ha='center', va='center')
                 canvas.draw()
                 return None, None
-
-            # Percentage of passing runs per block, computed over the
-            # testbenches that actually ran: global_pass ANDs all of them, so a
-            # permanently broken testbench would flatten the whole matrix to 0 %
-            # and hide the corner behaviour of the ones that worked.
-            yield_df = valid_df.assign(_eff_pass=_dl.effective_pass(valid_df))
-            pivot = yield_df.pivot_table(index=y_col, columns=x_col,
-                                         values='_eff_pass', aggfunc='mean')
-
+            if matrix is None:
+                return None, None
+            pivot = matrix.table
             cax = ax.matshow(pivot, cmap='RdYlGn', vmin=0, vmax=1)
             cbar = fig.colorbar(cax, ax=ax, fraction=0.046, pad=0.04)
             cbar.ax.yaxis.set_tick_params(color=fg)
@@ -445,22 +488,14 @@ class PlotManager:
             ax.xaxis.set_ticks_position('bottom')
             ax.set_xlabel(x_col, color=fg)
             ax.set_ylabel(y_col, color=fg)
-            errored = _dl.errored_testbenches(valid_df)
-            excluded = (f"  ({', '.join(errored)} errored - excluded)"
-                        if errored else "")
-            ax.set_title(f"Corner Yield Matrix: {y_col} vs {x_col}{excluded}",
-                         color=fg, pad=20)
+            ax.set_title(matrix.title, color=fg, pad=20)
 
         elif mode == "Correlation Heatmap":
-            numeric_cols = valid_df.select_dtypes(include=[np.number]).columns.tolist()
-            plot_cols = [c for c in numeric_cols
-                         if not c.endswith('_pass') and c not in _NON_DATA_COLS]
-            active_cols = [c for c in plot_cols if valid_df[c].nunique() > 1]
-
-            if len(active_cols) < 2:
+            corr = plot_data.correlation(valid_df)
+            if corr is None:
                 ax.text(0.5, 0.5, "Not enough varying data for correlation map.", color=fg, ha='center', va='center', transform=ax.transAxes)
             else:
-                corr = valid_df[active_cols].corr()
+                active_cols = list(corr.columns)
                 # Mask the self-correlation diagonal (always 1.0 → deep red);
                 # grey reads as "not informative" instead of "strongly correlated".
                 masked = np.ma.masked_where(np.eye(len(active_cols), dtype=bool), corr.values)
@@ -483,62 +518,52 @@ class PlotManager:
                 ax.set_title("Parameter Correlation Matrix", color=fg, pad=20)
 
         elif mode == "Sensitivity (Tornado)":
-            if target == "-" or target not in valid_df.columns or current_stim is None:
+            bars = plot_data.tornado(valid_df, current_stim, target, group_col)
+            if bars is None:
                 ax.text(0.5, 0.5, "Select a target measurement first.", color=fg, ha='center', va='center')
+            elif not bars.bars:
+                ax.text(0.5, 0.5, "No varied parameters found.", color=fg, ha='center', va='center')
             else:
-                correlations = []
-                for p in list(current_stim.params.keys()):
-                    if p in valid_df.columns and valid_df[p].nunique() > 1:
-                        if pd.api.types.is_numeric_dtype(valid_df[p]): corr = valid_df[p].corr(valid_df[target])
-                        else: corr = pd.Series(pd.factorize(valid_df[p])[0]).corr(valid_df[target])
-                        if not np.isnan(corr): correlations.append((p, corr))
-
-                if not correlations:
-                    ax.text(0.5, 0.5, "No varied parameters found.", color=fg, ha='center', va='center')
+                labels = [p for p, _ in bars.bars]
+                if bars.grouped:
+                    # One bar per group value, side by side within the
+                    # parameter's row, in the group's colour; the sign is the
+                    # bar's direction, as ungrouped.
+                    n = len(bars.groups)
+                    height = 0.8 / n
+                    for k, g in enumerate(bars.groups):
+                        offs = np.arange(len(labels)) - 0.4 + height * (k + 0.5)
+                        vals = [v[k] for _, v in bars.bars]
+                        ax.barh(offs, np.nan_to_num(vals), height=height,
+                                color=category_color(k, n), edgecolor='black',
+                                linewidth=0.5, alpha=0.8, label=f"{bars.group}={g}")
+                    ax.set_yticks(range(len(labels)))
+                    ax.set_yticklabels(labels)
+                    leg = ax.legend(facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
+                                    loc='best', fontsize=9)
+                    for t in leg.get_texts():
+                        t.set_color(th["legend_text"])
                 else:
-                    correlations.sort(key=lambda x: abs(x[1]))
-                    labels, values = [x[0] for x in correlations], [x[1] for x in correlations]
+                    values = [v[0] for _, v in bars.bars]
                     colors = ['#2ecc71' if v >= 0 else '#e74c3c' for v in values]
                     ax.barh(labels, values, color=colors, edgecolor='black', linewidth=0.5, alpha=0.8)
-                    ax.axvline(0, color=th["grid"], linestyle='-', linewidth=1)
-                    ax.set_xlabel("Correlation Impact (Sensitivity)", color=fg)
-                    ax.set_ylabel("", color=fg)
-                    ax.set_title(f"Sensitivity Analysis for: {target}", color=fg, pad=15)
-                    ax.tick_params(colors=fg)
+                ax.axvline(0, color=th["grid"], linestyle='-', linewidth=1)
+                ax.set_xlabel("Correlation Impact (Sensitivity)", color=fg)
+                ax.set_ylabel("", color=fg)
+                ax.set_title(f"Sensitivity Analysis for: {target}"
+                             + (f"  grouped by {bars.group}" if bars.grouped else ""),
+                             color=fg, pad=15)
+                ax.tick_params(colors=fg)
 
         elif mode == "Fail Breakdown (Pie Chart)":
-            pass_cols = [c for c in valid_df.columns if c.endswith('_pass') and not c.endswith('_overall_pass') and c != 'global_pass']
-            # Count a fail only where the measurement actually produced a value.
-            # A crashed testbench sets every one of its *_pass flags False, and
-            # counting those would report a broken schematic as a spec failure.
-            fail_counts = {}
-            n_usable = 0
-            for col in pass_cols:
-                name = col[: -len('_pass')]
-                usable = _dl.plot_rows(valid_df, current_stim, [name])
-                n_usable += len(usable)
-                n_fail = int((usable[col] == False).sum())
-                if n_fail:
-                    fail_counts[name] = n_fail
-
-            if not fail_counts:
-                # No failing spec is not full yield: a run where everything
-                # crashed has no spec failures either, and its summary says 0 %.
-                n_err = len(valid_df) - len(_dl.valid_rows(valid_df))
-                if not pass_cols:
-                    msg, color = "No measurements with specs to analyze.", fg
-                elif not n_usable:
-                    msg, color = "No usable measurements: every run errored.", '#e74c3c'
-                elif n_err:
-                    msg = (f"No spec failures in the usable runs\n"
-                           f"({n_err} of {len(valid_df)} runs errored).")
-                    color = '#f39c12'
-                else:
-                    msg, color = "100% Yield! No failures to analyze.", '#2ecc71'
-                ax.text(0.5, 0.5, msg, color=color, ha='center', va='center', fontsize=14, weight='bold')
+            breakdown = plot_data.fail_breakdown(valid_df, current_stim)
+            if not breakdown.counts:
+                color = {"neutral": fg, "error": '#e74c3c', "warn": '#f39c12',
+                         "ok": '#2ecc71'}[breakdown.status]
+                ax.text(0.5, 0.5, breakdown.message, color=color, ha='center', va='center', fontsize=14, weight='bold')
                 ax.axis('off')
             else:
-                labels, sizes = list(fail_counts.keys()), list(fail_counts.values())
+                labels, sizes = list(breakdown.counts.keys()), list(breakdown.counts.values())
                 colors = plt.cm.Pastel1(np.linspace(0, 1, len(labels)))
                 explode = [0.1 if s == max(sizes) else 0 for s in sizes]
                 patches, texts, autotexts = ax.pie(
@@ -566,6 +591,9 @@ class PlotManager:
                         # (None = "all measurements", the pre-selector layout).
                         if getattr(cls, "supports_param", False):
                             kwargs["param"] = plugin_param
+                        # Group-aware plugins colour by a swept input.
+                        if getattr(cls, "supports_group", False):
+                            kwargs["group"] = _dl.group_column(valid_df, group_col) or None
                         try:
                             plugin.draw(fig, ax, valid_df, current_stim, **kwargs)
                         except TypeError:
@@ -582,283 +610,32 @@ class PlotManager:
         canvas.draw()
         return sc_plot, scatter_df
 
-    @staticmethod
-    def _draw_xy_overlay(
-        fig,
-        canvas,
-        adir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        x_col: str,
-        x_axis_label: str,
-        title_prefix: str,
-        empty_msg: str,
-        no_files_msg: str,
-        time_autoscale: bool = False,
-        x_log: bool = False,
-        y_log: bool = False,
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-        transform=None,
-        y_label: str = "Signal Value",
-    ) -> dict:
-        """
-        Overlay per-run curves from CSV files. Internal helper shared by
-        ``draw_transient_plot``, ``draw_dc_sweep``, ``draw_noise_plot`` and
-        ``draw_spectrum_plot``.
-        The Bode plot uses its own implementation because it needs two stacked
-        subplots.
-
-        *group_map* (``run_id -> value``) plus *group_label* colour the curves by
-        a swept input parameter instead of by run index — see _OverlayStyle.
-
-        *transform*, when given, maps each curve's ``(x, y)`` arrays to the
-        arrays actually drawn (the spectrum's FFT). A curve it raises
-        ValueError for is skipped, and the error is shown when no curve is
-        left.
-        """
-        th = _resolve_theme(theme, bg_color=bg_color)
-        fg = th["fg"]
-        line_map: dict = {}
-
-        # ── Mandatory ghost-fix (Project Brief §3) ────────────────────────────
-        fig.clf()
-        ax = fig.add_subplot(111)
-        ax.set_facecolor(th["bg"])
-        fig.patch.set_facecolor(th["bg"])
-
-        # ── Guard: nothing to plot ────────────────────────────────────────────
-        if not adir or not run_ids or not signals:
-            ax.text(
-                0.5, 0.5, empty_msg,
-                ha="center", va="center", color="gray",
-                transform=ax.transAxes, fontsize=11,
-            )
-            ax.axis("off")
-            canvas.draw()
-            return line_map
-
-        # ── Discover matching files ───────────────────────────────────────────
-        run_id_set = set(run_ids)
-        matched: list[tuple[str, str]] = []
-        for fpath in Path(adir).glob("run_*.csv"):
-            rid = fpath.name[4:].split("__", 1)[0]
-            if rid in run_id_set:
-                matched.append((rid, str(fpath)))
-
-        if not matched:
-            ax.text(0.5, 0.5, no_files_msg, ha="center", va="center", color="gray",
-                    transform=ax.transAxes, fontsize=11, wrap=True)
-            ax.axis("off")
-            canvas.draw()
-            return line_map
-
-        # ── X-axis auto-scaling (transient only): probe first file ───────────
-        x_scale, x_unit = 1.0, ""
-        if time_autoscale:
-            try:
-                probe_full = pd.read_csv(matched[0][1], usecols=[x_col])
-                t_max = probe_full[x_col].abs().max()
-                if t_max >= 1.0:
-                    x_scale, x_unit = 1.0, "s"
-                elif t_max >= 1e-3:
-                    x_scale, x_unit = 1e3, "ms"
-                elif t_max >= 1e-6:
-                    x_scale, x_unit = 1e6, "µs"
-                else:
-                    x_scale, x_unit = 1e9, "ns"
-            except Exception:
-                pass
-
-        # ── Alpha auto-fade ───────────────────────────────────────────────────
-        n_curves = len(matched) * len(signals)
-        alpha = 1.0 if n_curves <= 50 else max(0.05, 50.0 / n_curves)
-
-        # ── Color / line-style / legend policy ────────────────────────────────
-        style = _OverlayStyle(
-            signals, [rid for rid, _ in matched],
-            group_map=group_map, group_label=group_label, pass_map=pass_map,
-        )
-
-        # ── Draw curves ───────────────────────────────────────────────────────
-        first_error: str = ""
-        transform_error: str = ""
-        drawn_any = False
-        for run_id, fpath in matched:
-            try:
-                df = pd.read_csv(fpath)
-            except Exception as exc:
-                if not first_error:
-                    first_error = str(exc)
-                continue
-
-            if x_col not in df.columns:
-                continue
-
-            if equations:
-                from chipify.expression import default_evaluator
-                import logging
-                for eq in equations:
-                    eq_name = eq.get("name", "").strip()
-                    eq_expr = eq.get("expr", "").strip()
-                    if eq_name and eq_expr:
-                        try:
-                            df = default_evaluator.evaluate_dataframe_column(
-                                df, eq_name, eq_expr
-                            )
-                        except Exception as exc:
-                            logging.getLogger("chipify.plot").debug(
-                                "Waveform equation %r skipped: %s", eq_name, exc)
-
-            x = df[x_col] * x_scale if time_autoscale else df[x_col]
-            for sig in signals:
-                if sig not in df.columns:
-                    continue
-                cx, cy = x, df[sig]
-                if transform is not None:
-                    try:
-                        cx, cy = transform(df[x_col].to_numpy(), df[sig].to_numpy())
-                    except ValueError as exc:
-                        if not transform_error:
-                            transform_error = f"run {run_id}, {sig}: {exc}"
-                        continue
-                lines = ax.plot(cx, cy, color=style.color(run_id, sig),
-                                linestyle=style.linestyle(sig), alpha=alpha,
-                                linewidth=0.8, rasterized=(n_curves > 200))
-                if lines:
-                    line_map[lines[0]] = (run_id, sig)
-                drawn_any = True
-
-        if not drawn_any:
-            if first_error:
-                msg = f"Could not read any waveform data.\n({first_error})"
-            elif transform_error:
-                msg = f"Could not draw any curve.\n({transform_error})"
-            else:
-                msg = "Waveform files exist but contain no matching signal columns."
-            ax.text(0.5, 0.5, msg, ha="center", va="center", color="gray",
-                    transform=ax.transAxes, fontsize=11)
-            ax.axis("off")
-            canvas.draw()
-            return line_map
-
-        # ── Axes labels ───────────────────────────────────────────────────────
-        x_label = f"{x_axis_label} ({x_unit})" if x_unit else x_axis_label
-        ax.set_xlabel(x_label, color=fg)
-        ax.set_ylabel(y_label, color=fg)
-        if x_log:
-            ax.set_xscale("log")
-        if y_log:
-            ax.set_yscale("log")
-        n_runs_drawn = len({rid for rid, _ in matched})
-        ax.set_title(
-            f"{title_prefix} — {n_runs_drawn} run(s) × {len(signals)} signal(s)"
-            + (f"  grouped by {group_label}" if style.grouped else "")
-            + (f"  [α={alpha:.2f}]" if n_curves > 50 else ""),
-            color=fg, pad=10,
-        )
-        ax.tick_params(colors=fg)
-        for spine in ax.spines.values():
-            spine.set_edgecolor(th["spine"])
-        ax.grid(True, linestyle="--", alpha=0.2, color=th["grid"])
-
-        # ── Legend ────────────────────────────────────────────────────────────
-        ax.legend(handles=style.legend_handles(), loc="best",
-                  facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
-                  labelcolor=th["legend_text"], fontsize=9)
-
-        fig.tight_layout()
-        canvas.draw()
-        return line_map
+    # ── Waveform overlays ────────────────────────────────────────────────────
+    # The drawers below keep their historical signatures (the report renderer,
+    # the PDF and the tests call them), and draw through one OverlayPainter
+    # from an OverlayData. The GUI loads that data on a worker thread and hands
+    # it in with ``data=``; everyone else lets the drawer load it here.
 
     @staticmethod
-    def draw_transient_plot(
-        fig,
-        canvas,
-        tran_dir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-    ) -> dict:
+    def draw_transient_plot(fig, canvas, tran_dir: str, run_ids: list,
+                            signals: list, **kw) -> dict:
         """Overlay time-domain waveforms from per-run CSV files."""
-        return PlotManager._draw_xy_overlay(
-            fig, canvas, tran_dir, run_ids, signals,
-            x_col="time",
-            x_axis_label="Time",
-            title_prefix="Transient Overlay",
-            empty_msg=("No transient data.\nRun a simulation with "
-                       "transient_signals defined,\n"
-                       "then select signals and click Refresh."),
-            no_files_msg=("No transient CSV files found for the selected runs.\n"
-                          "The simulation may not have used transient_signals, "
-                          "or the files have been removed."),
-            time_autoscale=True,
-            pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
-            group_map=group_map, group_label=group_label,
-        )
+        return draw_waveform("transient", fig, canvas, tran_dir, run_ids,
+                             signals, **kw)
 
     @staticmethod
-    def draw_dc_sweep(
-        fig,
-        canvas,
-        dc_dir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-    ) -> dict:
+    def draw_dc_sweep(fig, canvas, dc_dir: str, run_ids: list,
+                      signals: list, **kw) -> dict:
         """Overlay DC sweep curves from per-run CSV files.
 
         Expects CSVs with a ``sweep`` column as the X axis (the sweep
         parameter from the testbench's ``.dc`` statement).
         """
-        return PlotManager._draw_xy_overlay(
-            fig, canvas, dc_dir, run_ids, signals,
-            x_col="sweep",
-            x_axis_label="Sweep",
-            title_prefix="DC Sweep Overlay",
-            empty_msg=("No DC sweep data.\nRun a simulation with "
-                       "dc_signals defined,\n"
-                       "then select signals and click Refresh."),
-            no_files_msg=("No DC sweep CSV files found for the selected runs.\n"
-                          "The simulation may not have used dc_signals, "
-                          "or the files have been removed."),
-            time_autoscale=False,
-            pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
-            group_map=group_map, group_label=group_label,
-        )
+        return draw_waveform("dc", fig, canvas, dc_dir, run_ids, signals, **kw)
 
     @staticmethod
-    def draw_noise_plot(
-        fig,
-        canvas,
-        noise_dir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-    ) -> dict:
+    def draw_noise_plot(fig, canvas, noise_dir: str, run_ids: list,
+                        signals: list, **kw) -> dict:
         """Overlay the noise spectral densities of a ``.noise`` analysis.
 
         Reads the per-run CSVs ``NoiseAnalysis`` writes from ``noise_signals``
@@ -866,39 +643,12 @@ class PlotManager:
         and draws them log-log, the usual form of a noise spectrum: a 1/f
         corner and a white floor are straight lines there.
         """
-        return PlotManager._draw_xy_overlay(
-            fig, canvas, noise_dir, run_ids, signals,
-            x_col="frequency",
-            x_axis_label="Frequency (Hz)",
-            title_prefix="Noise Spectrum",
-            empty_msg=("No noise data.\nRun a simulation with "
-                       "noise_signals defined,\n"
-                       "then select signals and click Refresh."),
-            no_files_msg=("No noise CSV files found for the selected runs.\n"
-                          "The simulation may not have used noise_signals, "
-                          "or the files have been removed."),
-            time_autoscale=False, x_log=True, y_log=True,
-            pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
-            group_map=group_map, group_label=group_label,
-            y_label="Noise density (V/√Hz)",
-        )
+        return draw_waveform("noise", fig, canvas, noise_dir, run_ids,
+                             signals, **kw)
 
     @staticmethod
-    def draw_spectrum_plot(
-        fig,
-        canvas,
-        tran_dir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        window: str = "",
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-    ) -> dict:
+    def draw_spectrum_plot(fig, canvas, tran_dir: str, run_ids: list,
+                           signals: list, **kw) -> dict:
         """Overlay the amplitude spectra (dB) of the transient waveforms.
 
         Reads the same per-run transient CSVs as ``draw_transient_plot``,
@@ -914,197 +664,435 @@ class PlotManager:
         and the mean removed (``remove_dc``): the window would otherwise smear
         the bias point over the lowest bins drawn.
         """
-        from chipify import spectrum
-
-        name = spectrum.check_window(window or spectrum.DEFAULT_WINDOW)
-
-        def _to_spectrum(time, values):
-            freq, amp = spectrum.amplitude_spectrum(time, values, name,
-                                                    remove_dc=True)
-            return freq[1:], spectrum.to_db(amp[1:])
-
-        return PlotManager._draw_xy_overlay(
-            fig, canvas, tran_dir, run_ids, signals,
-            x_col="time",
-            x_axis_label="Frequency (Hz)",
-            title_prefix=f"Spectrum ({spectrum.WINDOW_LABELS[name]} window)",
-            empty_msg=("No transient data.\nThe spectrum is computed from "
-                       "transient_signals: run a simulation with them defined,\n"
-                       "then select signals and click Refresh."),
-            no_files_msg=("No transient CSV files found for the selected runs.\n"
-                          "The simulation may not have used transient_signals, "
-                          "or the files have been removed."),
-            time_autoscale=False, x_log=True,
-            pass_map=pass_map, bg_color=bg_color, equations=equations, theme=theme,
-            group_map=group_map, group_label=group_label,
-            transform=_to_spectrum, y_label="Amplitude (dB)",
-        )
+        return draw_waveform("spectrum", fig, canvas, tran_dir, run_ids,
+                             signals, **kw)
 
     @staticmethod
-    def draw_bode_plot(
-        fig,
-        canvas,
-        ac_dir: str,
-        run_ids: list,
-        signals: list,
-        *,
-        pass_map: dict | None = None,
-        bg_color: str = "#1a1a1a",
-        equations: list | None = None,
-        theme=None,
-        group_map: dict | None = None,
-        group_label: str = "",
-    ) -> dict:
+    def draw_bode_plot(fig, canvas, ac_dir: str, run_ids: list,
+                       signals: list, **kw) -> dict:
         """Stacked Bode plot — magnitude (dB) above, phase (deg) below.
 
         Each *signal* refers to the base name as declared in ``ac_signals``;
         the underlying CSV is expected to contain ``<sig>_mag`` (linear) and
         ``<sig>_phase`` (degrees) columns produced by ``ACAnalysis``.
         """
-        th = _resolve_theme(theme, bg_color=bg_color)
+        return draw_waveform("ac", fig, canvas, ac_dir, run_ids, signals, **kw)
+
+
+#: Per view: x label, title prefix, y label, and the messages for "nothing
+#: selected" and "no files for the selected runs".
+_OVERLAY_TEXT: dict[str, dict[str, str]] = {
+    "transient": {
+        "x": "Time", "title": "Transient Overlay", "y": "Signal Value",
+        "stacked": "Transient",
+        "empty": ("No transient data.\nRun a simulation with "
+                  "transient_signals defined,\n"
+                  "then select signals and click Refresh."),
+        "no_files": ("No transient CSV files found for the selected runs.\n"
+                     "The simulation may not have used transient_signals, "
+                     "or the files have been removed."),
+    },
+    "dc": {
+        "x": "Sweep", "title": "DC Sweep Overlay", "y": "Signal Value",
+        "stacked": "DC Sweep",
+        "empty": ("No DC sweep data.\nRun a simulation with "
+                  "dc_signals defined,\n"
+                  "then select signals and click Refresh."),
+        "no_files": ("No DC sweep CSV files found for the selected runs.\n"
+                     "The simulation may not have used dc_signals, "
+                     "or the files have been removed."),
+    },
+    "noise": {
+        "x": "Frequency (Hz)", "title": "Noise Spectrum",
+        "y": "Noise density (V/√Hz)",
+        "empty": ("No noise data.\nRun a simulation with "
+                  "noise_signals defined,\n"
+                  "then select signals and click Refresh."),
+        "no_files": ("No noise CSV files found for the selected runs.\n"
+                     "The simulation may not have used noise_signals, "
+                     "or the files have been removed."),
+    },
+    "spectrum": {
+        "x": "Frequency (Hz)", "title": "Spectrum", "y": "Amplitude (dB)",
+        "empty": ("No transient data.\nThe spectrum is computed from "
+                  "transient_signals: run a simulation with them defined,\n"
+                  "then select signals and click Refresh."),
+        "no_files": ("No transient CSV files found for the selected runs.\n"
+                     "The simulation may not have used transient_signals, "
+                     "or the files have been removed."),
+    },
+    "ac": {
+        "x": "Frequency (Hz)", "title": "Bode Plot", "y": "Magnitude (dB)",
+        "empty": ("No AC data.\nRun a simulation with ac_signals defined,\n"
+                  "then select signals and click Refresh.\n\n"
+                  "If you did and still see nothing, check out/chipify.log for a\n"
+                  "'... analysis produced no data' warning (the testbench's .ac\n"
+                  "may not be producing data to capture)."),
+        "no_files": ("No AC CSV files found for the selected runs.\n"
+                     "The AC analysis may have produced no data — check "
+                     "out/chipify.log for a\n'... analysis produced no data' warning, "
+                     "or the files have been removed."),
+    },
+}
+
+
+def overlay_message(view: str, data, adir: str = "", run_ids=(), signals=()) -> str:
+    """Why an overlay has nothing to draw, or ``""`` when it has curves.
+
+    *adir*, *run_ids* and *signals* are the request; *data* the loaded
+    :class:`~chipify.overlay_data.OverlayData` (None when nothing was loaded).
+    """
+    text = _OVERLAY_TEXT[view]
+    if not adir or not run_ids or not signals or data is None:
+        return text["empty"]
+    if not data.files:
+        return text["no_files"]
+    if data.curves:
+        return ""
+    if view == "ac":
+        return "AC CSVs found but no '<sig>_mag' / '<sig>_phase' columns matched."
+    if data.first_error:
+        return f"Could not read any waveform data.\n({data.first_error})"
+    if data.transform_error:
+        return f"Could not draw any curve.\n({data.transform_error})"
+    return "Waveform files exist but contain no matching signal columns."
+
+
+def draw_overlay_message(fig, canvas, view: str, message: str, theme=None,
+                         bg_color: str = "#1a1a1a") -> None:
+    """Replace the figure with *message*, as every overlay drew its empty state."""
+    th = _resolve_theme(theme, bg_color=bg_color)
+    fig.clf()
+    fig.patch.set_facecolor(th["bg"])
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(th["bg"])
+    wrap = message == _OVERLAY_TEXT[view]["no_files"]
+    ax.text(0.5, 0.5, message, ha="center", va="center", color="gray",
+            transform=ax.transAxes, fontsize=11, wrap=wrap)
+    ax.axis("off")
+    canvas.draw()
+
+
+#: Most curves an overlay places its legend for with ``loc="best"``.
+_BEST_LEGEND_MAX_CURVES = 200
+
+
+class OverlayPainter:
+    """Draws one :class:`~chipify.overlay_data.OverlayData` onto a figure.
+
+    Three steps, so the GUI can spread a large overlay over several event-loop
+    turns (``gui_qt/services/overlay_draw``) while reports draw it in one go
+    (:func:`draw_waveform`): :meth:`setup` builds the axes, titles and labels,
+    :meth:`add` creates the next curves, :meth:`finish` adds the legend.
+    Artists and their order are the same either way.
+    """
+
+    def __init__(self, fig, data, *, theme=None, bg_color: str = "#1a1a1a",
+                 pass_map: dict | None = None, group_map: dict | None = None,
+                 group_label: str = "") -> None:
+        self.fig = fig
+        self.data = data
+        self.th = _resolve_theme(theme, bg_color=bg_color)
+        styling = {"group_map": group_map, "group_label": group_label,
+                   "pass_map": pass_map}
+        self.style = _OverlayStyle(data.signals, data.run_ids, **styling)
+        #: Per pane, for a stacked plot.
+        self.lane_styles = _OverlayStyle.for_lanes(data, **styling)
+        self.line_map: dict = {}
+        #: For the hover of a stacked plot's digital signals:
+        #: ``{line: x -> value text}`` and ``{axes: (x, y) -> hit}``.
+        self.value_text: dict = {}
+        self.pick: dict = {}
+        #: Drawn above the curves by :meth:`finish`.
+        self.on_top: list = []
+        self._boxes: dict[int, tuple] = {}
+        self.axes: dict[str, object] = {}
+        self._next = 0
+        self._rasterized = data.n_curves > 200
+
+    @property
+    def done(self) -> bool:
+        return self._next >= len(self.data.curves)
+
+    @property
+    def remaining(self) -> int:
+        return len(self.data.curves) - self._next
+
+    def setup(self, *, fixed_limits: bool = False) -> None:
+        """Clear the figure and build the axes, without curves or legend.
+
+        *fixed_limits* sets the data limits from the loaded data, so the axes
+        already have the extent the curves will give them: what lets the GUI
+        draw them in batches onto a finished background.
+        """
+        if self.data.stacked:
+            self._setup_stacked()
+            return
+        th, data = self.th, self.data
         fg = th["fg"]
-        line_map: dict = {}
-
-        fig.clf()
-        fig.patch.set_facecolor(th["bg"])
-
-        if not ac_dir or not run_ids or not signals:
-            ax = fig.add_subplot(111)
+        spec = data.spec
+        text = _OVERLAY_TEXT[data.view]
+        self.fig.clf()
+        self.fig.patch.set_facecolor(th["bg"])
+        if data.view == "ac":
+            ax_mag, ax_phase = self.fig.subplots(2, 1, sharex=True)
+            self.axes = {"mag": ax_mag, "phase": ax_phase}
+            for ax in (ax_mag, ax_phase):
+                ax.set_facecolor(th["bg"])
+                ax.tick_params(colors=fg)
+                for spine in ax.spines.values():
+                    spine.set_edgecolor(th["spine"])
+                ax.grid(True, which="both", linestyle="--", alpha=0.2, color=th["grid"])
+                ax.set_xscale("log")
+            ax_mag.set_ylabel("Magnitude (dB)", color=fg)
+            ax_phase.set_ylabel("Phase (°)", color=fg)
+            ax_phase.set_xlabel("Frequency (Hz)", color=fg)
+            title_ax = ax_mag
+            title = f"{text['title']} — {data.n_runs} run(s) × {len(data.signals)} signal(s)"
+        else:
+            ax = self.fig.add_subplot(111)
             ax.set_facecolor(th["bg"])
-            ax.text(
-                0.5, 0.5,
-                "No AC data.\nRun a simulation with ac_signals defined,\n"
-                "then select signals and click Refresh.\n\n"
-                "If you did and still see nothing, check out/chipify.log for a\n"
-                "'... analysis produced no data' warning (the testbench's .ac\n"
-                "may not be producing data to capture).",
-                ha="center", va="center", color="gray",
-                transform=ax.transAxes, fontsize=11,
-            )
-            ax.axis("off")
-            canvas.draw()
-            return line_map
-
-        run_id_set = set(run_ids)
-        matched: list[tuple[str, str]] = []
-        for fpath in Path(ac_dir).glob("run_*.csv"):
-            rid = fpath.name[4:].split("__", 1)[0]
-            if rid in run_id_set:
-                matched.append((rid, str(fpath)))
-
-        if not matched:
-            ax = fig.add_subplot(111)
-            ax.set_facecolor(th["bg"])
-            ax.text(
-                0.5, 0.5,
-                "No AC CSV files found for the selected runs.\n"
-                "The AC analysis may have produced no data — check "
-                "out/chipify.log for a\n'... analysis produced no data' warning, "
-                "or the files have been removed.",
-                ha="center", va="center", color="gray",
-                transform=ax.transAxes, fontsize=11, wrap=True,
-            )
-            ax.axis("off")
-            canvas.draw()
-            return line_map
-
-        ax_mag, ax_phase = fig.subplots(2, 1, sharex=True)
-        for ax in (ax_mag, ax_phase):
-            ax.set_facecolor(th["bg"])
+            self.axes = {"": ax}
+            x_label = text["x"]
+            if data.x_unit:
+                x_label = f"{x_label} ({data.x_unit})"
+            ax.set_xlabel(x_label, color=fg)
+            ax.set_ylabel(text["y"], color=fg)
+            if spec.x_log:
+                ax.set_xscale("log")
+            if spec.y_log:
+                ax.set_yscale("log")
             ax.tick_params(colors=fg)
             for spine in ax.spines.values():
                 spine.set_edgecolor(th["spine"])
-            ax.grid(True, which="both", linestyle="--", alpha=0.2, color=th["grid"])
-            ax.set_xscale("log")
+            ax.grid(True, linestyle="--", alpha=0.2, color=th["grid"])
+            title_ax = ax
+            prefix = text["title"]
+            if data.view == "spectrum":
+                from chipify import spectrum
+                prefix = f"Spectrum ({spectrum.WINDOW_LABELS[data.window]} window)"
+            title = f"{prefix} — {data.n_runs} run(s) × {len(data.signals)} signal(s)"
+        title += (f"  grouped by {self.style.group_label}" if self.style.grouped else "")
+        title += (f"  [α={data.alpha:.2f}]" if data.n_curves > 50 else "")
+        title_ax.set_title(title, color=fg, pad=10)
 
-        n_curves = len(matched) * len(signals)
-        alpha = 1.0 if n_curves <= 50 else max(0.05, 50.0 / n_curves)
+        if fixed_limits:
+            for pane, ax in self.axes.items():
+                lim = data.limits.get(pane)
+                if lim is not None:
+                    ax.update_datalim([(lim[0], lim[2]), (lim[1], lim[3])])
+                    ax.autoscale_view()
 
-        style = _OverlayStyle(
-            signals, [rid for rid, _ in matched],
-            group_map=group_map, group_label=group_label, pass_map=pass_map,
-        )
+    def _setup_stacked(self) -> None:
+        """One axes per lane over a shared x axis.
 
-        drawn_any = False
-        for run_id, fpath in matched:
-            try:
-                df = pd.read_csv(fpath)
-            except Exception:
+        Only the lowest lane has x ticks and one axes behind all of them draws
+        the grid: with both in every lane, 17 lanes took 0.8 s per redraw.
+        """
+        th, data = self.th, self.data
+        fg, lanes = th["fg"], data.lanes
+        self.fig.clf()
+        self.fig.patch.set_facecolor(th["bg"])
+        # No hspace here: tight_layout skips a grid with spacing of its own.
+        grid = self.fig.add_gridspec(len(lanes), 1,
+                                     height_ratios=[ln.height for ln in lanes])
+        back = self.fig.add_subplot(grid[:, 0])
+        back.set_facecolor(th["bg"])
+        back.set_navigate(False)
+        back.set_zorder(-1)
+        back.tick_params(left=False, labelleft=False, bottom=False, labelbottom=False)
+        for spine in back.spines.values():
+            spine.set_visible(False)
+        back.grid(True, axis="x", linestyle="--", alpha=0.2, color=th["grid"])
+        few = len(lanes) <= 6
+        self.axes = {}
+        for i, lane in enumerate(lanes):
+            ax = self.fig.add_subplot(grid[i, 0], sharex=back)
+            self.axes[lane.pane] = ax
+            ax.set_facecolor("none")
+            for spine in ax.spines.values():
+                spine.set_edgecolor(th["spine"])
+            if i < len(lanes) - 1:
+                ax.xaxis.set_visible(False)
+            else:
+                ax.tick_params(axis="x", bottom=True, labelbottom=True, colors=fg)
+                label = _OVERLAY_TEXT[data.view]["x"]
+                ax.set_xlabel(f"{label} ({data.x_unit})" if data.x_unit else label,
+                              color=fg)
+            ax.tick_params(axis="y", colors=fg, labelsize=8)
+            _x0, _x1, lo, hi = data.limits.get(lane.pane, (0.0, 1.0, 0.0, 1.0))
+            if lane.kind == "digital":
+                n = len(lane.rows)
+                ax.set_ylim(0, n)
+                ax.yaxis.set_major_locator(FixedLocator([n - k - 0.5 for k in range(n)]))
+                ax.set_yticklabels(lane.rows)
+                ax.tick_params(axis="y", length=0, labelsize=9)
                 continue
+            pad = 0.08 * (hi - lo) or 0.1 * abs(hi) or 1.0
+            ax.set_ylim(lo - pad, hi + pad)
+            ax.set_ylabel(lane.label, color=fg, rotation=0, ha="right", va="center",
+                          fontsize=9)
+            ax.yaxis.set_major_locator(MaxNLocator(4 if few else 2,
+                                                   integer=lane.kind == "value"))
+            if lane.kind == "value":
+                ax.yaxis.set_major_formatter(FuncFormatter(
+                    lambda v, _pos, ln=lane: _buses.format_value(
+                        int(v) % (1 << ln.bits), ln.bits, ln.format, prefix=True)
+                    if data.limits[ln.pane][2] <= v <= data.limits[ln.pane][3] else ""))
+        extents = list(data.limits.values())
+        if extents:
+            x0, x1 = min(e[0] for e in extents), max(e[1] for e in extents)
+            back.set_xlim((x0, x1) if x1 > x0 else (x0 - 0.5, x1 + 0.5))
+        style = next(iter(self.lane_styles.values()))
+        title = f"{_OVERLAY_TEXT[data.view]['stacked']} — {data.n_runs} run(s)"
+        if style.grouped:
+            title += f"  grouped by {style.group_label}"
+        elif data.n_runs > 1:
+            title += "  (color = run index)"
+        self.axes[lanes[0].pane].set_title(title, color=fg, pad=10)
 
-            if "frequency" not in df.columns:
+    def layout(self) -> None:
+        """Fit the axes into the figure."""
+        self.fig.tight_layout()
+        if self.data.stacked:
+            # tight_layout spaces the lanes for x labels they do not have.
+            self.fig.subplots_adjust(hspace=0.12)
+
+    def _digital_hit(self, x: float, y: float):
+        """The value box under (x, y) as the hover's hit, else None: a box is
+        pointed at by its inside, not by its outline."""
+        box = self._boxes.get(int(np.floor(y)))
+        if box is None:
+            return None
+        line, run_id, signal, x0, x1 = box
+        if not x0 <= x <= x1:
+            return None
+        return line, (run_id, signal), x, np.floor(y) + 0.5, x
+
+    def add(self, count: int | None = None) -> list:
+        """Create the next *count* curves (all that are left by default)."""
+        data, style = self.data, self.style
+        end = len(data.curves) if count is None else min(len(data.curves),
+                                                         self._next + count)
+        lines = []
+        scale = data.x_scale
+        for curve in data.curves[self._next:end]:
+            ax = self.axes[curve.pane]
+            x = curve.x * scale if scale != 1.0 else curve.x
+            if data.stacked:
+                lines.append(self._add_to_lane(ax, x, curve))
                 continue
+            (line,) = ax.plot(x, curve.y, color=style.color(curve.run_id, curve.signal),
+                              linestyle=style.linestyle(curve.signal),
+                              alpha=data.alpha, linewidth=0.8,
+                              rasterized=self._rasterized)
+            # No `picker`: nothing handles pick events, yet matplotlib ran
+            # contains() on every picker curve per click (238 ms at 500).
+            label = (curve.signal if not curve.pane
+                     else f"{curve.signal} ({curve.pane})")
+            self.line_map[line] = (curve.run_id, label)
+            lines.append(line)
+        self._next = end
+        return lines
 
-            if equations:
-                from chipify.expression import default_evaluator
-                for eq in equations:
-                    eq_name = eq.get("name", "").strip()
-                    eq_expr = eq.get("expr", "").strip()
-                    if eq_name and eq_expr:
-                        try:
-                            df = default_evaluator.evaluate_dataframe_column(
-                                df, eq_name, eq_expr
-                            )
-                        except Exception:
-                            pass
+    def _add_to_lane(self, ax, x, curve):
+        """Draw *curve* in its lane of a stacked plot."""
+        data, style = self.data, self.lane_styles[curve.pane]
+        boxed = curve.pane == "digital" and curve.signal in data.formats
+        many = len(data.files) * (len(style.signals) if style.bits else 1)
+        (line,) = ax.plot(
+            x, curve.y, color=style.resolve(style.lane_color_key(curve.run_id, curve.signal)),
+            alpha=1.0 if boxed or many <= 50 else max(0.05, 50.0 / many),
+            linewidth=0.8, rasterized=self._rasterized, scalex=False, scaley=False)
+        self.line_map[line] = (curve.run_id, curve.signal)
+        if curve.decoded is not None:
+            self.value_text[line] = (
+                lambda at, c=curve: data.value_text(c, at / data.x_scale))
+        if boxed:
+            self._boxes[int(np.floor((curve.y.min() + curve.y.max()) / 2))] = (
+                line, curve.run_id, curve.signal, float(x.min()), float(x.max()))
+            self.pick[ax] = self._digital_hit
+        return line
 
-            freq = df["frequency"]
-            for sig in signals:
-                mag_col = f"{sig}_mag"
-                ph_col = f"{sig}_phase"
-                if mag_col not in df.columns or ph_col not in df.columns:
-                    continue
-                color, ls = style.color(run_id, sig), style.linestyle(sig)
-                mag_db = 20.0 * np.log10(np.maximum(np.abs(df[mag_col].values), 1e-30))
-                lines = ax_mag.plot(freq, mag_db, color=color, linestyle=ls,
-                                    alpha=alpha, linewidth=0.8,
-                                    rasterized=(n_curves > 200))
-                if lines:
-                    line_map[lines[0]] = (run_id, f"{sig} (mag)")
-                # The phase pane is half the plot; registering its lines too is
-                # what makes hovering there identify a run (see curve_hover).
-                # No `picker`: nothing handles pick events, yet matplotlib ran
-                # contains() on every picker curve per click (238 ms at 500).
-                ph_lines = ax_phase.plot(freq, continuous_phase(df[ph_col]),
-                                         color=color, linestyle=ls,
-                                         alpha=alpha, linewidth=0.8,
-                                         rasterized=(n_curves > 200))
-                if ph_lines:
-                    line_map[ph_lines[0]] = (run_id, f"{sig} (phase)")
-                drawn_any = True
+    def legend_axes(self):
+        """The axes that carries the legend (the magnitude pane of a Bode)."""
+        return self.axes["mag" if "mag" in self.axes else ""]
 
-        if not drawn_any:
-            for ax in (ax_mag, ax_phase):
-                ax.cla()
-                ax.set_facecolor(th["bg"])
-                ax.axis("off")
-            ax_mag.text(
-                0.5, 0.5,
-                "AC CSVs found but no '<sig>_mag' / '<sig>_phase' columns matched.",
-                ha="center", va="center", color="gray",
-                transform=ax_mag.transAxes, fontsize=11,
-            )
-            canvas.draw()
-            return line_map
+    def finish(self):
+        """Add the legend; returns it (None when a stacked plot needs none).
 
-        ax_mag.set_ylabel("Magnitude (dB)", color=fg)
-        ax_phase.set_ylabel("Phase (°)", color=fg)
-        ax_phase.set_xlabel("Frequency (Hz)", color=fg)
-        n_runs_drawn = len({rid for rid, _ in matched})
-        ax_mag.set_title(
-            f"Bode Plot — {n_runs_drawn} run(s) × {len(signals)} signal(s)"
-            + (f"  grouped by {group_label}" if style.grouped else "")
-            + (f"  [α={alpha:.2f}]" if n_curves > 50 else ""),
-            color=fg, pad=10,
-        )
+        ``loc="best"`` tests every vertex of every curve against each
+        candidate place, on every draw: 0.7 s at 1800 curves, a freeze of its
+        own after the batched draw and again on each resize. Above the curve
+        count where the overlay is rasterised anyway it takes the upper right.
+        """
+        th = self.th
+        if self.data.stacked:
+            return self._finish_stacked()
+        many = self.data.n_curves > _BEST_LEGEND_MAX_CURVES
+        return self.legend_axes().legend(
+            handles=self.style.legend_handles(),
+            loc="upper right" if many else "best",
+            facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
+            labelcolor=th["legend_text"], fontsize=9)
 
-        ax_mag.legend(handles=style.legend_handles(), loc="best",
-                      facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
-                      labelcolor=th["legend_text"], fontsize=9)
 
-        fig.tight_layout()
-        canvas.draw()
-        return line_map
+    def _finish_stacked(self):
+        """Value texts, the ends of every bus's colour scale and, on the first
+        lane, what the colours of all lanes mean."""
+        th, legend = self.th, None
+        for i, lane in enumerate(self.data.lanes):
+            ax, style = self.axes[lane.pane], self.lane_styles[lane.pane]
+            roles = (("group", "fail") if i == 0 else ()) + ("bit",)
+            handles = style.legend_handles(roles)
+            if handles:
+                legend = ax.legend(
+                    handles=handles, loc="upper right", ncols=len(handles),
+                    facecolor=th["legend_bg"], edgecolor=th["legend_edge"],
+                    labelcolor=th["legend_text"], fontsize=8, borderpad=0.3,
+                    handlelength=1.2, columnspacing=1.0)
+                self.on_top.append(legend)
+            if lane.kind == "digital":
+                self.on_top.append(_ValueTexts(
+                    ax, self.data.texts, self.data.x_scale, th["fg"]))
+        return legend
+
+
+def draw_waveform(view: str, fig, canvas, adir: str, run_ids: list,
+                  signals: list, *, data=None, pass_map: dict | None = None,
+                  bg_color: str = "#1a1a1a", equations: list | None = None,
+                  theme=None, group_map: dict | None = None,
+                  group_label: str = "", window: str = "") -> dict:
+    """Draw one waveform *view* in a single pass; returns the hover's ``line_map``.
+
+    *data* is an :class:`~chipify.overlay_data.OverlayData` already loaded for
+    this selection (the GUI's worker thread); without it the CSVs are read
+    here. *group_map* (``run_id -> value``) plus *group_label* colour the curves
+    by a swept input parameter instead of by run index — see _OverlayStyle.
+    """
+    from chipify import overlay_data
+
+    if view == "spectrum":
+        from chipify import spectrum
+        window = spectrum.check_window(window or spectrum.DEFAULT_WINDOW)
+    if data is None and adir and run_ids and signals:
+        data = overlay_data.load_overlay(view, adir, run_ids, signals,
+                                         equations=equations, window=window)
+    message = overlay_message(view, data, adir if data is None else "-",
+                              run_ids if data is None else ["-"],
+                              signals if data is None else data.signals)
+    if message:
+        draw_overlay_message(fig, canvas, view, message, theme, bg_color)
+        return {}
+    painter = OverlayPainter(fig, data, theme=theme, bg_color=bg_color,
+                             pass_map=pass_map, group_map=group_map,
+                             group_label=group_label)
+    painter.setup()
+    painter.add()
+    painter.finish()
+    painter.layout()
+    canvas.draw()
+    return painter.line_map
 
 
 #: Waveform view -> overlay plotter. A view is what is drawn; the analysis kind

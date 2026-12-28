@@ -26,7 +26,8 @@ from typing import Any
 
 from chipify import settings
 from chipify.engines import xschem as _xs
-from chipify.engines.xschem import SchematicNode
+from chipify.engines.xschem import Area, NetlistNets, NetShape, SchematicNode
+from chipify.uikit.services import net_probe
 from chipify.uikit.services.yaml_editor_service import get_tests_dict
 
 PREVIEW_DIR_NAME = "schematic_preview"
@@ -62,6 +63,20 @@ class Hierarchy:
 
     root: SchematicNode
     missing: tuple[str, ...] = ()
+    #: The nets of the simulated netlist, None when unknown.
+    nets: NetlistNets | None = None
+    #: The analyses with node voltages that the ngspice and the VACASK control
+    #: blocks run (:func:`chipify.uikit.services.net_probe.bench_analyses`).
+    ngspice_analyses: tuple[str, ...] = ()
+    vacask_analyses: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Picture:
+    """A schematic's SVG and the area it shows (None: nets cannot be placed)."""
+
+    svg: bytes
+    area: Area | None = None
 
 
 def preview_dir() -> Path:
@@ -134,6 +149,9 @@ def _watched(root: SchematicNode) -> list[Path]:
 
 
 _tree_cache: dict[str, tuple[tuple[tuple[str, int, int], ...], Hierarchy]] = {}
+#: The nets of a testbench's sheets, by instance path and pictured area. Dropped
+#: with the testbench's tree: an edit anywhere can rename them.
+_nets_cache: dict[str, dict[tuple[str, Area], list[NetShape]]] = {}
 _tree_lock = threading.Lock()
 
 
@@ -158,13 +176,38 @@ def hierarchy(
             return hier
     with _tree_lock:        # dropped, so changed() does not retry a failure
         _tree_cache.pop(key, None)
+        _nets_cache.pop(key, None)
     text = _xs.hierarchy_netlist(sch, preview_dir() / f"net_{_tag(sch)}",
                                  should_stop=should_stop)
     root = _xs.schematic_tree(text) or SchematicNode(sch.stem, sch.stem, sch)
-    hier = Hierarchy(root, tuple(_xs.missing_by_schematic(text)))
+    # The netlist holds the ngspice control block, but not VACASK's.
+    sch_text = sch.read_text(encoding="utf-8", errors="replace") if sch.is_file() else ""
+    hier = Hierarchy(root, tuple(_xs.missing_by_schematic(text)), NetlistNets(text),
+                     net_probe.ngspice_analyses(text), net_probe.vacask_analyses(sch_text))
     with _tree_lock:
         _tree_cache[key] = (_signature(_watched(root)), hier)
     return hier
+
+
+def net_shapes(
+    bench: Path,
+    node: SchematicNode,
+    area: Area,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> list[NetShape]:
+    """The nets on *node*'s sheet below the testbench *bench*, placed on the
+    picture that shows *area*. Cached until the tree is netlisted again."""
+    key = (node.path, area)
+    with _tree_lock:
+        cached = _nets_cache.get(str(bench), {}).get(key)
+    if cached is not None:
+        return cached
+    shapes = _xs.sheet_nets(bench, node.path, node.sch, area,
+                            preview_dir() / f"net_{_tag(bench)}", should_stop=should_stop)
+    with _tree_lock:
+        _nets_cache.setdefault(str(bench), {})[key] = shapes
+    return shapes
 
 
 def changed(sch: Path) -> bool:
@@ -221,17 +264,19 @@ def render_svg(
     *,
     dark: bool,
     should_stop: Callable[[], bool] | None = None,
-) -> bytes:
-    """*sch* as xschem draws it, as SVG bytes with :func:`screen_lines`.
+) -> Picture:
+    """*sch* as xschem draws it, with :func:`screen_lines`.
 
     Not cached: an export takes about 0.06 to 0.13 s, and a cache keyed on the
     ``.sch`` would miss an edited ``.sym``, which changes the picture too.
     """
     out = preview_dir() / f"{_tag(sch)}_{'dark' if dark else 'light'}.svg"
-    _xs.export_svg(sch, out, dark=dark, should_stop=should_stop)
-    return screen_lines(out.read_text(encoding="utf-8", errors="replace")).encode("utf-8")
+    area = _xs.export_svg(sch, out, dark=dark, should_stop=should_stop)
+    svg = screen_lines(out.read_text(encoding="utf-8", errors="replace"))
+    return Picture(svg.encode("utf-8"), area)
 
 
 def clear_cache() -> None:
     with _tree_lock:
         _tree_cache.clear()
+        _nets_cache.clear()

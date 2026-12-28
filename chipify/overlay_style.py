@@ -9,7 +9,7 @@ the figures learned to group by a swept parameter the copy did not: a grouped
 Bode plot exported its curves coloured by run index, with no group legend.
 
 Headless on purpose: ``export_latex`` must not import matplotlib. Each colour
-has a *key* (``("group", i)``, ``("signal", j)``, ``("run", k)``,
+has a *key* (``("group", i)``, ``("signal", j)``, ``("run", k)``, ``("bit", b)``,
 ``("fail", 0)``, ``("neutral", 0)``) that :meth:`OverlayStyle.resolve` turns
 into a colour; the TeX writer names its ``\\definecolor`` entries after the key.
 """
@@ -48,13 +48,18 @@ class OverlayStyle:
     *shade* maps a run's position in ``[0.1, 0.9]`` to its colour: the figure
     passes matplotlib's viridis, the TeX export the headless
     ``palette.viridis``.
+
+    *bits* is for a stacked plot's lane that holds one bus: its signals are the
+    bits, lowest first, shaded from the first to the last. A line style per bit
+    would repeat every four bits, so grouped bits share one.
     """
 
     def __init__(self, signals: Iterable[str], run_ids: Iterable[str],
                  group_map: Mapping[str, Any] | None = None,
                  group_label: str = "",
                  pass_map: Mapping[str, bool] | None = None,
-                 *, shade: Callable[[float], Any] = viridis) -> None:
+                 *, shade: Callable[[float], Any] = viridis,
+                 bits: bool = False) -> None:
         run_ids = list(run_ids)
         self.signals = list(signals)
         self.group_label = group_label or ""
@@ -63,6 +68,7 @@ class OverlayStyle:
         # Ignored while grouping: see the class docstring.
         self.pass_map = {} if self.grouped else dict(pass_map or {})
         self.single_signal = len(self.signals) == 1
+        self.bits = bits and not self.single_signal
         self._shade = shade
         self._sig_index = {sig: i for i, sig in enumerate(self.signals)}
 
@@ -72,7 +78,8 @@ class OverlayStyle:
             self.group_values = _dl.sort_group_values(
                 {self.group_map[r] for r in run_ids if r in self.group_map}
             )
-            self.sig_style = {sig: GROUP_LINESTYLES[i % len(GROUP_LINESTYLES)]
+            self.sig_style = {sig: "-" if self.bits
+                              else GROUP_LINESTYLES[i % len(GROUP_LINESTYLES)]
                               for i, sig in enumerate(self.signals)}
         else:
             self.sig_style = {sig: "-" for sig in self.signals}
@@ -81,6 +88,22 @@ class OverlayStyle:
         self._group_index = {v: i for i, v in enumerate(self.group_values)}
         self._run_index = {rid: i for i, rid in enumerate(self.runs)}
         self._run_shade = np.linspace(0.1, 0.9, max(1, len(self.runs)))
+
+    @classmethod
+    def for_lanes(cls, data: Any, **kw: Any) -> dict[str, "OverlayStyle"]:
+        """One style per pane of a stacked plot (``overlay_data.OverlayData``).
+
+        A lane has its name beside it, so its colours are free for the runs, as
+        in an overlay of one signal; only a bus's waveforms need them for the
+        bits. *kw* goes to the constructor.
+        """
+        return {ln.pane: (cls(ln.signals, data.run_ids, bits=True, **kw)
+                          if ln.kind == "bus" else cls(ln.signals[:1], data.run_ids, **kw))
+                for ln in data.lanes}
+
+    def lane_color_key(self, run_id: str, sig: str) -> ColorKey:
+        """:meth:`color_key` in a lane, whose rows share one style."""
+        return self.color_key(run_id, sig if self.bits else self.signals[0])
 
     def is_fail(self, run_id: str) -> bool:
         return self.pass_map.get(run_id, True) is False if self.pass_map else False
@@ -95,6 +118,8 @@ class OverlayStyle:
         if self.single_signal:
             k = self._run_index.get(run_id)
             return ("run", k) if k is not None else ("signal", 0)
+        if self.bits:
+            return ("bit", self._sig_index[sig])
         return ("signal", self._sig_index[sig])
 
     def resolve(self, key: ColorKey) -> Any:
@@ -106,6 +131,8 @@ class OverlayStyle:
             return category_color(i, len(self.signals))
         if role == "run":
             return self._shade(float(self._run_shade[i]))
+        if role == "bit":
+            return self._shade(0.1 + 0.8 * i / (len(self.signals) - 1))
         if role == "fail":
             return FAIL_HEX
         return NEUTRAL
@@ -122,7 +149,7 @@ class OverlayStyle:
         if self.grouped:
             for i, val in enumerate(self.group_values):
                 entries.append((("group", i), "-", f"{self.group_label}={val}"))
-            if len(self.signals) > 1:
+            if len(self.signals) > 1 and not self.bits:
                 for sig in self.signals:
                     entries.append((("neutral", 0), self.sig_style[sig], sig))
             return entries
@@ -131,6 +158,9 @@ class OverlayStyle:
             # The first run's shade, viridis(0.1).
             entries.append((("run", 0), "-",
                             f"{self.signals[0]}  (color = run index)"))
+        elif self.bits:
+            entries += [(("bit", i), "-", self.signals[i])
+                        for i in (0, len(self.signals) - 1)]
         else:
             for j, sig in enumerate(self.signals):
                 entries.append((("signal", j), "-", sig))

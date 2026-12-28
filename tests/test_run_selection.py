@@ -53,8 +53,14 @@ def test_errored_rows_are_excluded_from_the_valid_selection():
     assert tl.select_run_ids(df, tl.RUN_MODE_ALL) == ["000000", "000002"]
 
 
-def test_selection_is_capped():
-    assert len(tl.select_run_ids(_df(tl.RUN_CAP + 50), tl.RUN_MODE_ALL)) == tl.RUN_CAP
+def test_selection_is_not_capped():
+    """N > 500 means N: the old cap of 500 cut "First 1200" to 500 silently."""
+    df = _df(2000)
+    assert len(tl.select_run_ids(df, tl.RUN_MODE_ALL)) == 2000
+    assert len(tl.select_run_ids(df, "First N", n=1200)) == 1200
+    assert len(tl.select_run_ids(df, "first:1500")) == 1500
+    custom = " ".join(str(i) for i in range(700))
+    assert len(tl.select_run_ids(df, tl.RUN_MODE_CUSTOM, custom=custom)) == 700
 
 
 def test_missing_run_id_column_yields_nothing():

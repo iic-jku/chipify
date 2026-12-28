@@ -39,6 +39,10 @@ class PlotType:
     view: str = ""
     #: True when ``export_latex`` has a pgfplots generator for this type.
     supports_latex: bool = False
+    #: Option key -> how the Reports dialog edits it, where the type needs
+    #: other choices than the key usually has: the yield matrix's ``x``/``y``
+    #: are swept inputs, not any column.
+    option_kinds: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_waveform(self) -> bool:
@@ -51,9 +55,10 @@ class PlotType:
 
 #: Every plot type a ``reports:`` block may declare.
 #:
-#: ``supports_latex`` is False where ``export_latex`` has no pgfplots generator
-#: yet (the other advanced plots and the spectrum). Asking for LaTeX there warns
-#: rather than failing, so the plot's other formats are still written.
+#: Every type has a pgfplots generator (``export_latex``); a test keeps
+#: ``supports_latex`` in step with ``export_latex.adv_latex_available`` and
+#: ``OVERLAY_LATEX_EXPORTS``. A type without one would warn on ``latex``
+#: rather than fail, so the plot's other formats are still written.
 PLOT_TYPES: dict[str, PlotType] = {
     "scatter": PlotType(
         "scatter", required=("x", "y"), optional=("group",),
@@ -61,15 +66,33 @@ PLOT_TYPES: dict[str, PlotType] = {
     ),
     "corner_yield": PlotType(
         "corner_yield", required=("x", "y"), adv_mode="Corner Yield Matrix",
+        supports_latex=True, option_kinds={"x": "axis_sweep", "y": "axis_sweep"},
     ),
     "correlation": PlotType(
-        "correlation", adv_mode="Correlation Heatmap",
+        "correlation", adv_mode="Correlation Heatmap", supports_latex=True,
     ),
     "tornado": PlotType(
-        "tornado", required=("target",), adv_mode="Sensitivity (Tornado)",
+        "tornado", required=("target",), optional=("group",),
+        adv_mode="Sensitivity (Tornado)", supports_latex=True,
     ),
     "fail_breakdown": PlotType(
         "fail_breakdown", adv_mode="Fail Breakdown (Pie Chart)",
+        supports_latex=True,
+    ),
+    # The built-in distribution plot plugins (plot_plugins/distribution_plots).
+    # Without `param` they draw every measurement as a panel grid, as the
+    # Analytics tab's "All measurements" box does.
+    "qq": PlotType(
+        "qq", optional=("param", "group"), adv_mode="QQ Plot (Normality)",
+        supports_latex=True,
+    ),
+    "ecdf": PlotType(
+        "ecdf", optional=("param", "group"), adv_mode="ECDF + Spec Limits",
+        supports_latex=True,
+    ),
+    "yield_vs_spec": PlotType(
+        "yield_vs_spec", optional=("param", "group"),
+        adv_mode="Yield vs Spec Curve", supports_latex=True,
     ),
     "histogram": PlotType(
         "histogram", required=("param",),
@@ -77,11 +100,11 @@ PLOT_TYPES: dict[str, PlotType] = {
         supports_latex=True,
     ),
     "transient": PlotType(
-        "transient", optional=("signals", "group", "runs"),
+        "transient", optional=("signals", "group", "runs", "layout"),
         kind="transient", supports_latex=True,
     ),
     "dc": PlotType(
-        "dc", optional=("signals", "group", "runs"),
+        "dc", optional=("signals", "group", "runs", "layout"),
         kind="dc", supports_latex=True,
     ),
     "bode": PlotType(
@@ -93,11 +116,11 @@ PLOT_TYPES: dict[str, PlotType] = {
         "noise", optional=("signals", "group", "runs"),
         kind="noise", supports_latex=True,
     ),
-    # FFT of the transient waveforms (chipify.spectrum). No pgfplots generator:
-    # the TeX overlay exporters write the captured CSVs, not a spectrum.
+    # FFT of the transient waveforms (chipify.spectrum); its TeX holds the
+    # spectra the figure draws, not the captured time-domain data.
     "spectrum": PlotType(
         "spectrum", optional=("signals", "group", "runs", "window"),
-        kind="transient", view="spectrum",
+        kind="transient", view="spectrum", supports_latex=True,
     ),
 }
 

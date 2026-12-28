@@ -8,18 +8,23 @@ failed"); they skip there and run in CI, which installs the pip wheels.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QByteArray, QEvent, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QFrame  # noqa: E402
+from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFrame, QGraphicsRectItem  # noqa: E402
 
-from chipify.engines.xschem import SchematicNode  # noqa: E402
+from chipify.engines import xschem  # noqa: E402
+from chipify.engines.xschem import NetShape, SchematicNode  # noqa: E402
 from chipify.gui_qt.tabs import schematic_tab as st  # noqa: E402
 from chipify.gui_qt.widgets.helpers import wait_until  # noqa: E402
 from chipify.uikit.services import schematic_preview as svc  # noqa: E402
@@ -59,7 +64,7 @@ def calls(monkeypatch):
 
     def _render(sch, *, dark, should_stop=None):
         seen.append(("render", Path(sch), dark))
-        return _SVG
+        return svc.Picture(_SVG)
 
     def _tree(sch, *, refresh=False, should_stop=None):
         seen.append(("tree", Path(sch), refresh))
@@ -369,3 +374,386 @@ def test_a_failed_export_shows_xschems_message(window, calls, monkeypatch, tmp_p
     tab.reload()
     assert wait_until(lambda: "empty picture" in tab.message.text())
     assert tab.stack.currentWidget() is tab.message
+
+
+# ── Nets: highlight, capture, plot ───────────────────────────────────────────
+
+class _Renderer:
+    def __init__(self, _data) -> None:
+        pass
+
+    def isValid(self) -> bool:  # noqa: N802 — Qt API
+        return True
+
+
+class _Item(QGraphicsRectItem):
+    """A picture without QtSvg, so these tests run where it is missing."""
+
+    def __init__(self) -> None:
+        super().__init__(0, 0, 40000, 28000)
+
+    def setSharedRenderer(self, _renderer) -> None:  # noqa: N802 — Qt API
+        pass
+
+
+def _wire(net: str, y: float) -> NetShape:
+    return NetShape("wire", tuple(net.split(",")), 4000, y, 36000, y)
+
+
+_SHEETS = {
+    "": [_wire("outp", 4000), _wire("x1.tail", 8000), _wire("GND", 12000),
+         _wire("ghost", 16000), _wire("D[1],D[0]", 20000),
+         NetShape("pin", ("outp",), 36000, 4000, 36000, 4000)],
+    "x1": [_wire("OUTP", 14000), _wire("x1.tail", 24000)],
+}
+_NETS = xschem.NetlistNets("x1 outp GND amp\nR1 D[1] D[0] 1\n.subckt amp o g\nR1 o tail 1\n.ends\n")
+
+
+@pytest.fixture()
+def probe(window, monkeypatch, tmp_path):
+    """The tab on a saved datasheet with one testbench, shown, nets loaded."""
+    from chipify import settings
+    monkeypatch.setattr(settings, "TB_DIR", tmp_path)
+    monkeypatch.setattr(settings, "IN_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OUT_DIR", str(tmp_path / "out"))
+    (tmp_path / "tb_a.sch").write_text("v {}\n", encoding="utf-8")
+    (tmp_path / "d.yaml").write_text(
+        "# kept until captured\nparameters:\n  temp: [27]\ntests:\n  tb_a:\n    gain: {min: 1}\n",
+        encoding="utf-8")
+    monkeypatch.setattr(st, "svg_classes", lambda: (_Renderer, _Item))
+    monkeypatch.setattr(svc, "xschem_available", lambda: True)
+    monkeypatch.setattr(svc, "render_svg",
+                        lambda sch, **_k: svc.Picture(b"", (0.0, 0.0, 1.0, 1.0)))
+    tab = window.schematic_tab
+    tab.analyses = ("transient",)
+    child = SchematicNode("x1", "amp", tmp_path / "amp.sch", "x1")
+    unused = SchematicNode("amp_old", "amp_old", tmp_path / "old.sch", "", simulated=False)
+    monkeypatch.setattr(svc, "hierarchy", lambda sch, **_k: svc.Hierarchy(
+        SchematicNode(sch.stem, sch.stem, sch, "", [child, unused]), (), _NETS, tab.analyses))
+    tab.jobs = []
+
+    def _shapes(_bench, node, _area, **_k):
+        tab.jobs.append(node.path)
+        return _SHEETS[node.path]
+    monkeypatch.setattr(svc, "net_shapes", _shapes)
+    window.set_active_datasheet("d.yaml")
+    window.resize(1200, 900)
+    window.tabs.setCurrentWidget(tab)
+    window.show()
+    _nets_ready(tab)
+    return tab
+
+
+def _nets_ready(tab) -> None:
+    assert wait_until(lambda: tab._hier is not None and not (
+        tab._svg_loader.busy or tab._tree_loader.busy or tab._nets_loader.busy))
+
+
+def _at(tab, y: float, x: float = 20000) -> QPoint:
+    return tab.view.mapFromScene(x, y)
+
+
+def _click(tab, y: float, x: float = 20000, modifiers=Qt.NoModifier) -> None:
+    QTest.mouseClick(tab.view.viewport(), Qt.LeftButton, modifiers, _at(tab, y, x))
+
+
+def _hover(tab, y: float) -> None:
+    pos = QPointF(_at(tab, y))
+    vp = tab.view.viewport()
+    QApplication.sendEvent(vp, QMouseEvent(
+        QEvent.MouseMove, pos, QPointF(vp.mapToGlobal(pos.toPoint())),
+        Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+
+
+def _marked(tab, which: str) -> int:
+    return sum(i.path().elementCount() // 2 for i in tab.view._marks[which])
+
+
+def test_hover_highlights_the_whole_net_and_names_it(probe) -> None:
+    _hover(probe, 4000)
+    assert probe.net_label.text() == "v(outp): not captured"
+    assert _marked(probe, "hover") == 2                     # the wire and the pin
+    assert probe.view.viewport().cursor().shape() == Qt.PointingHandCursor
+    _hover(probe, 12000)
+    assert "always 0 V" in probe.net_label.text()
+    _hover(probe, 16000)
+    assert "nothing simulated connects" in probe.net_label.text()
+    _hover(probe, 26000)
+    assert _marked(probe, "hover") == 0 and probe.net_label.text() == ""
+    assert not probe.btn_capture.isVisible()
+
+
+def test_click_selects_and_a_drag_does_not(probe) -> None:
+    vp = probe.view.viewport()
+    QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, _at(probe, 4000))
+    QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, _at(probe, 4000) + QPoint(60, 0))
+    assert probe.selected_nets() == []
+    _click(probe, 4000)
+    assert probe.selected_nets() == ["outp"] and _marked(probe, "selected") == 2
+    _click(probe, 8000, modifiers=Qt.ControlModifier)
+    assert probe.selected_nets() == ["outp", "x1.tail"]
+    _click(probe, 4000, modifiers=Qt.ControlModifier)
+    assert probe.selected_nets() == ["x1.tail"]
+    _click(probe, 26000)                                    # beside every net
+    assert probe.selected_nets() == ["x1.tail"]
+    QTest.keyClick(probe.view, Qt.Key_Escape)
+    assert probe.selected_nets() == [] and _marked(probe, "selected") == 0
+
+
+def test_double_click_fits_only_beside_a_net(probe) -> None:
+    vp = probe.view.viewport()
+    probe.view.zoom(1.01)
+    QTest.mouseDClick(vp, Qt.LeftButton, Qt.NoModifier, _at(probe, 4000))
+    assert not probe.view.auto_fit
+    QTest.mouseDClick(vp, Qt.LeftButton, Qt.NoModifier, _at(probe, 26000))
+    assert probe.view.auto_fit
+
+
+def test_a_bus_asks_which_bit(probe) -> None:
+    _click(probe, 20000)
+    assert probe.selected_nets() == []
+    actions = probe.bus_menu.actions()
+    assert [a.text() for a in actions] == ["All 2 bits", "", "D[1]", "D[0]"]
+    actions[3].trigger()
+    probe.bus_menu.close()
+    assert probe.selected_nets() == ["D[0]"] and _marked(probe, "selected") == 1
+
+
+def test_a_whole_bus_is_captured_and_plotted_as_one(probe, window, tmp_path) -> None:
+    builds = []
+    build = window.editor_tab._build_form
+    window.editor_tab._build_form = lambda: (builds.append(1), build())
+    _click(probe, 20000)
+    probe.bus_menu.actions()[0].trigger()
+    probe.bus_menu.close()
+    assert probe.selected_nets() == ["D[1]", "D[0]"]
+    assert probe.net_label.text() == "D[1:0]: not captured"
+    assert probe.btn_capture.text() == "Capture D[1:0]"
+    window.editor_tab.set_signals("tb_a", "transient", ["D[0]"], True)
+    probe._update_net_line()
+    assert probe.net_label.text() == "D[1:0]: 1 of 2 bits captured"
+    builds.clear()
+    probe.btn_capture.click()
+    tb = window.editor_tab.current_document()["tests"]["tb_a"]
+    assert tb["transient_signals"] == ["v(D[0])", "v(D[1])"] and len(builds) == 1
+
+    _load_run(window, tmp_path, "time,v(D[1]),v(D[0])", "a")
+    probe._show_waveforms()
+    panel = probe.panel
+    assert panel.isVisible() and panel.layout_combo.currentData() == "stacked"
+    assert [g.name for g in panel._request()[0].groups] == ["D[1:0]"]
+    assert panel.plot.wait_idle()
+    # The user's choice stays when the nets are plotted again.
+    panel.layout_combo.setCurrentIndex(0)
+    probe._show_waveforms()
+    assert panel._request()[0].groups == () and panel.plot.wait_idle()
+
+    probe.btn_capture.click()                               # stop capturing
+    assert "transient_signals" not in window.editor_tab.current_document()["tests"]["tb_a"]
+    _click(probe, 4000)
+    assert probe.btn_capture.text() == "Capture v(outp)"
+
+
+def test_a_selection_is_kept_on_another_sheet(probe) -> None:
+    _click(probe, 4000)
+    top = probe.tree.topLevelItem(0)
+    probe.tree.setCurrentItem(top.child(0))
+    _nets_ready(probe)
+    assert probe.jobs == ["", "x1"]
+    assert probe.selected_nets() == ["outp"] and _marked(probe, "selected") == 1
+    probe.tree.setCurrentItem(top.child(1))                 # not simulated: no nets
+    _nets_ready(probe)
+    assert probe.jobs == ["", "x1"] and _marked(probe, "selected") == 0
+
+
+def test_failed_nets_leave_the_picture(probe, monkeypatch) -> None:
+    def _fail(*_a, **_k):
+        raise RuntimeError("no resolved_net")
+    monkeypatch.setattr(svc, "net_shapes", _fail)
+    probe.btn_refresh.click()
+    _nets_ready(probe)
+    assert probe.stack.currentWidget() is probe.view and probe.view.item is not None
+    assert "no resolved_net" in probe.net_label.text()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_capture_and_stop_in_both_views(probe, window, tmp_path, raw) -> None:
+    editor = window.editor_tab
+    if raw:
+        editor.mode_combo.setCurrentText("Raw YAML")
+        assert wait_until(lambda: editor.stack.currentIndex() == 1)
+    before = (tmp_path / "d.yaml").read_text(encoding="utf-8")
+    _click(probe, 8000)
+    assert probe.btn_capture.text() == "Capture v(x1.tail)"
+    probe.btn_capture.click()
+    tb = editor.current_document()["tests"]["tb_a"]
+    assert tb["transient_signals"] == ["v(x1.tail)"] and tb["gain"]
+    assert probe.net_label.text() == (
+        "v(x1.tail): captured (transient), the next run records it")
+    # Unsaved like a typed edit; Run saves it.
+    assert editor.has_unsaved_changes()
+    assert (tmp_path / "d.yaml").read_text(encoding="utf-8") == before
+    assert editor.autosave_for_run(editor.current_yaml_path)
+    assert "v(x1.tail)" in (tmp_path / "d.yaml").read_text(encoding="utf-8")
+
+    assert probe.btn_capture.text() == "Stop capturing v(x1.tail)"
+    probe.btn_capture.click()
+    assert "transient_signals" not in editor.current_document()["tests"]["tb_a"]
+
+
+def test_capture_leaves_invalid_yaml_alone(probe, window, monkeypatch) -> None:
+    from chipify.gui_qt.tabs import editor_tab
+    said: list[str] = []
+    monkeypatch.setattr(editor_tab.QMessageBox, "critical", lambda *a: said.append(a[2]))
+    editor = window.editor_tab
+    editor.mode_combo.setCurrentText("Raw YAML")
+    assert wait_until(lambda: editor.stack.currentIndex() == 1)
+    editor.raw_editor.setPlainText("tests: [")
+    assert not editor.set_signals("tb_a", "transient", ["outp"], True)
+    assert editor.raw_editor.toPlainText() == "tests: [" and said
+
+
+def test_several_analyses_offer_a_menu_and_none_no_button(probe, window) -> None:
+    probe.analyses = ("transient", "ac")
+    probe.btn_refresh.click()
+    _nets_ready(probe)
+    _click(probe, 4000)
+    probe.btn_capture.click()
+    actions = probe.capture_menu.actions()
+    assert [(a.text(), a.isChecked()) for a in actions] == [("Transient", False), ("AC", False)]
+    actions[1].trigger()
+    probe.capture_menu.close()
+    assert window.editor_tab.current_document()["tests"]["tb_a"]["ac_signals"] == ["v(outp)"]
+    assert probe.net_label.text().startswith("v(outp): captured (AC)")
+
+    probe._set_captured(("outp",), "ac", False)
+    probe.analyses = ()
+    probe.btn_refresh.click()
+    _nets_ready(probe)
+    assert "no waveforms in this testbench" in probe.net_label.text()
+    assert not probe.btn_capture.isVisible()
+
+
+def test_a_captured_net_the_netlist_lost_can_be_removed(probe, window) -> None:
+    window.editor_tab.set_signals("tb_a", "transient", ["ghost"], True)
+    _click(probe, 16000)
+    assert "nothing simulated connects" in probe.net_label.text()
+    assert probe.btn_capture.text() == "Stop capturing v(ghost)"
+
+
+def _load_run(window, tmp_path, columns: str, stamp: str) -> None:
+    folder = tmp_path / "out" / "analysis_data" / "transient" / stamp
+    folder.mkdir(parents=True)
+    n = columns.count(",")
+    for tb in ("tb_a", "tb_b"):
+        for run in (1, 2):
+            rows = "\n".join(",".join([f"{t}e-6"] + [str(run)] * n) for t in range(5))
+            (folder / f"run_{run:06d}__{tb}.csv").write_text(
+                f"{columns}\n{rows}\n", encoding="utf-8")
+    df = pd.DataFrame({"run_id": [1, 2], "temp": [27, 85], "global_pass": [True, True]})
+    df.attrs["analysis_dirs"] = {"transient": str(folder)}
+    window.show_results(df, window.app_state.current_stim, switch_tab=False)
+
+
+def _lines(panel) -> int:
+    assert panel.plot.wait_idle()
+    return sum(len(ax.lines) for ax in panel.canvas.figure.axes)
+
+
+def test_a_recorded_net_is_plotted(probe, window, tmp_path) -> None:
+    panel = probe.panel
+    _load_run(window, tmp_path, "time,v(outp)", "a")
+    _click(probe, 8000)                                     # not recorded
+    assert panel.isHidden()
+    _click(probe, 4000)
+    assert panel.isVisible() and _lines(panel) == 2         # two runs, one testbench
+    assert not panel.kind_combo.isVisible() and panel.btn_latex.isEnabled()
+    picture, plot = probe.splitter.sizes()
+    assert picture > plot > 200
+
+    _click(probe, 8000, modifiers=Qt.ControlModifier)
+    assert _lines(panel) == 2
+    assert "did not record v(x1.tail)" in panel.note_label.text()
+    _click(probe, 8000)
+    assert _lines(panel) == 0 and not panel.btn_latex.isEnabled()
+
+    # The next run records it: plotted without another click.
+    _load_run(window, tmp_path, "time,v(outp),v(x1.tail)", "b")
+    assert _lines(panel) == 2 and panel.btn_latex.isEnabled()
+    panel.btn_close.click()
+    assert panel.isHidden() and probe.selected_nets() == ["x1.tail"]
+
+
+def test_a_run_that_finishes_behind_another_tab_is_plotted_on_return(
+    probe, window, tmp_path,
+) -> None:
+    """A finished run switches to its results."""
+    _load_run(window, tmp_path, "time,v(outp)", "a")
+    _click(probe, 8000)
+    window.tabs.setCurrentWidget(window.measurements_tab)
+    _load_run(window, tmp_path, "time,v(outp),v(x1.tail)", "b")
+    assert probe.panel.isHidden()
+    window.tabs.setCurrentWidget(probe)
+    assert _lines(probe.panel) == 2
+
+
+def test_run_selection_grouping_and_export(probe, window, tmp_path, monkeypatch) -> None:
+    from chipify.gui_qt.services import figure_export, latex_export
+    panel = probe.panel
+    _load_run(window, tmp_path, "time,v(outp),v(x1.tail)", "a")
+    _click(probe, 4000)
+    _click(probe, 8000, modifiers=Qt.ControlModifier)
+    assert _lines(panel) == 4
+    panel.mode_combo.setCurrentText("Custom IDs")
+    panel.n_edit.setText("2")
+    panel._on_mode()
+    assert _lines(panel) == 2
+    images, tex = [], []
+    monkeypatch.setattr(figure_export, "export_figure", lambda *a: images.append(a[2]))
+    monkeypatch.setattr(latex_export, "export_overlay_latex",
+                        lambda *a, **k: tex.append((a, k)))
+    panel.btn_export.click()
+    panel.btn_latex.click()
+    assert images == ["nets"]
+    (args, kwargs), = tex
+    assert args[3:5] == (["000002"], ["v(outp)", "v(x1.tail)"])
+    # The curves on screen: read again, they would include the other testbench.
+    assert [Path(f).name for _, f in kwargs["data"].files] == ["run_000002__tb_a.csv"]
+
+
+def test_an_edited_schematic_is_mentioned(probe, window, tmp_path) -> None:
+    from chipify.gui_qt.widgets import probe_panel
+    _load_run(window, tmp_path, "time,v(outp)", "a")
+    os.utime(tmp_path / "tb_a.sch", (1, 1))
+    _click(probe, 4000)
+    assert wait_until(lambda: not probe.panel._age.busy)
+    assert probe.panel.note_label.text() == ""
+    later = time.time() + 60
+    os.utime(tmp_path / "tb_a.sch", (later, later))
+    probe.panel.redraw()
+    assert wait_until(lambda: not probe.panel._age.busy)
+    assert probe.panel.note_label.text() == probe_panel.NEWER
+
+
+def test_another_testbench_clears_the_selection(probe, window, tmp_path) -> None:
+    _load_run(window, tmp_path, "time,v(outp)", "a")
+    _click(probe, 4000)
+    assert probe.panel.isVisible()
+    window.editor_tab._action_add_test()
+    probe.reload()
+    probe.bench_combo.setCurrentIndex(1)
+    assert probe.selected_nets() == [] and probe.panel.isHidden()
+    assert probe.net_label.text() == ""
+
+
+def test_pointing_does_not_work_out_the_selected_bus_again(probe, monkeypatch) -> None:
+    _click(probe, 20000)
+    probe.bus_menu.actions()[0].trigger()
+    probe.bus_menu.close()
+    asked: list[str] = []
+    state = probe._net_state
+    monkeypatch.setattr(probe, "_net_state",
+                        lambda net, doc=None: (asked.append(net), state(net, doc))[1])
+    _hover(probe, 8000)
+    assert probe.net_label.text().startswith("v(x1.tail)") and asked == ["x1.tail"]
+    assert probe.btn_capture.text() == "Capture D[1:0]"

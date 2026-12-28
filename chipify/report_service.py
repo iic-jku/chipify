@@ -78,11 +78,16 @@ def default_plot_name(spec: PlotSpec) -> str:
         parts += [_slug(opts.get("x")), "vs", _slug(opts.get("y"))]
     elif spec.type == "histogram":
         parts.append(_slug(opts.get("param")))
+    elif spec.type in ("qq", "ecdf", "yield_vs_spec"):
+        # Without `param` the plot shows every measurement.
+        parts.append(_slug(opts["param"]) if opts.get("param") else "all")
     elif spec.type == "tornado":
         parts.append(_slug(opts.get("target")))
     else:
         signals = opts.get("signals") or []
         parts += [_slug(s) for s in signals[:3]]
+        if opts.get("layout") == "stacked":
+            parts.append("stacked")
     if opts.get("group"):
         parts += ["by", _slug(opts["group"])]
     return "_".join(p for p in parts if p)
@@ -133,21 +138,36 @@ def _render_waveform(spec: PlotSpec, df, stim, out_root, theme, figsize=None):
     draw_fn = WAVEFORM_DRAWERS[view]
     extra = {"window": str(opts.get("window") or "")} if view == "spectrum" else {}
 
+    # Loaded once: the figure and the TeX file draw the same curves.
+    from chipify import buses, overlay_data
+    stacked = opts.get("layout") == "stacked"
+    if stacked:
+        signals = buses.collapse(signals, _tl.list_kind_signals(stim, kind))
+    chosen = _tl.waveform_selection(stim, df, kind, signals, run_ids, stacked)
+    if chosen["error"]:
+        raise ValueError(chosen["error"])
+    signals = chosen["signals"]
+    data = overlay_data.load_overlay(view, adir, run_ids, signals,
+                                     equations=equations,
+                                     window=extra.get("window", ""),
+                                     groups=chosen["groups"])
+    pass_map = _tl.run_pass_map(df)
+    group_map = _tl.run_group_map(df, group_col)
+
     fig, canvas = _new_figure(figsize)
-    draw_fn(fig, canvas, adir, run_ids, signals,
-            pass_map=_tl.run_pass_map(df), equations=equations, theme=theme,
-            group_map=_tl.run_group_map(df, group_col), group_label=group_col,
-            **extra)
+    draw_fn(fig, canvas, adir, run_ids, signals, data=data,
+            pass_map=pass_map, equations=equations, theme=theme,
+            group_map=group_map, group_label=group_col, **extra)
 
     if not ptype.supports_latex:
         return fig, None
 
     def _latex(dest: Path, stem: str):
         from chipify import export_latex
-        gen, _default_stem = export_latex.OVERLAY_LATEX_EXPORTS[kind]
+        gen, _default_stem = export_latex.OVERLAY_LATEX_EXPORTS[view]
         return gen(str(dest), stem, adir, run_ids, signals, equations,
-                   group_map=_tl.run_group_map(df, group_col),
-                   group_label=group_col)
+                   group_map=group_map, group_label=group_col,
+                   pass_map=pass_map, data=data)
 
     return fig, _latex
 
@@ -177,7 +197,8 @@ def _render_histogram(spec: PlotSpec, df, stim, theme, figsize=None):
         bins = "auto" if bins_text == "Auto" else int(bins_text)
         return export_latex.generate_latex_export(
             stem, rows[param], str(hist["fit"]), bins, str(dest),
-            group_series=rows[group] if group else None)
+            group_series=rows[group] if group else None,
+            spec_limits=_dl.spec_limits(stim, param))
 
     return fig, _latex
 
@@ -196,20 +217,27 @@ def _render_advanced(spec: PlotSpec, df, stim, theme, figsize=None):
             col = str(opts.get(key, ""))
             if col not in df.columns:
                 raise ValueError(f"{key}: column {col!r} is not in this run's results")
+    mode = spec.plot_type.adv_mode
+    target = str(opts.get("target", ""))
+    # A distribution plot without `param` draws every measurement.
+    plugin_param = str(opts["param"]) if opts.get("param") else None
+    if plugin_param is not None and plugin_param not in df.columns:
+        raise ValueError(f"param: column {plugin_param!r} is not in this run's results")
     fig, canvas = _new_figure(figsize)
-    _artist, rows = PlotManager.draw_adv_plot(
-        fig, None, canvas, df, stim, spec.plot_type.adv_mode,
-        x_col, y_col, str(opts.get("target", "")), theme=theme,
-        group_col=group_col,
+    PlotManager.draw_adv_plot(
+        fig, None, canvas, df, stim, mode, x_col, y_col, target, theme=theme,
+        group_col=group_col, plugin_param=plugin_param,
     )
-    if spec.type != "scatter":    # the one advanced type with a pgfplots generator
+    from chipify import export_latex
+    if not export_latex.adv_latex_available(mode):
         return fig, None
 
     def _latex(dest: Path, stem: str):
-        from chipify import export_latex
-        # The rows the figure drew, so the file holds exactly its points.
-        return export_latex.generate_scatter_latex_export(
-            str(dest), stem, rows, x_col, y_col, group_col)
+        # Through the same row scoping and plot_data computation as the
+        # figure, so the file holds what it shows.
+        return export_latex.generate_adv_latex_export(
+            str(dest), stem, mode, df, stim, x_col=x_col, y_col=y_col,
+            target=target, group_col=group_col, plugin_param=plugin_param)
 
     return fig, _latex
 
@@ -304,6 +332,14 @@ def _write_plot(spec: PlotSpec, cfg: ReportsConfig, df, stim,
                 for path in (written or ()):
                     if path:
                         result.files.append(Path(path))
+                        if str(path).endswith(".tex"):
+                            from chipify.export_latex import large_figure_points
+                            points = large_figure_points(path)
+                            if points:
+                                result.warnings.append(
+                                    f"{stem}: the LaTeX figure has {points:,} data "
+                                    "points, more than pdflatex's default memory "
+                                    "holds; compile it with lualatex.")
                 continue
 
             exporter = exporters.get(fmt)

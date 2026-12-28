@@ -181,10 +181,13 @@ def test_plots_tab_empty_state(window):
     tt._redraw()                              # transient kind, no data
     tt.kind_combo.setCurrentText("DC Sweep")  # exercises the dc plotter path
     tt._redraw()
+    tt.wait_idle()
     tt.kind_combo.setCurrentText("Bode")      # exercises the ac/bode path
     tt._redraw()
+    tt.wait_idle()
     tt.kind_combo.setCurrentText("Spectrum")  # exercises the spectrum path
     tt._redraw()
+    tt.wait_idle()
     assert tt.canvas.figure.axes               # an axes was drawn each time
 
 
@@ -213,13 +216,14 @@ def test_plots_tab_spectrum_view(window, tmp_path):
     pt.kind_combo.setCurrentText("Spectrum")
     pt._on_kind_change()
     assert pt.window_combo.isVisibleTo(pt)
-    # The TeX exporter would write the time-domain CSVs under a spectrum's name.
-    assert not pt.btn_latex.isEnabled()
-    assert [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())] \
-        == ["v(out)"]
+    # The spectrum exports its FFTs as TeX, like every other view.
+    assert pt.btn_latex.isEnabled()
+    assert [i.text(0) for i in pt._signal_items()] == ["v(out)"]
 
     pt.window_combo.setCurrentIndex(pt.window_combo.findData("blackman_harris"))
     pt._redraw()
+    pt.wait_idle()
+    assert pt.wait_idle()
     ax = pt.canvas.figure.axes[0]
     assert ax.get_xlabel() == "Frequency (Hz)"
     assert "Blackman-Harris" in ax.get_title()
@@ -257,6 +261,7 @@ def test_plots_tab_group_by_offers_swept_parameters(window):
     # Selecting a group must not break the empty-data render path.
     pt.group_combo.setCurrentText("temp")
     pt._redraw()
+    pt.wait_idle()
     assert pt.canvas.figure.axes
 
 
@@ -280,6 +285,7 @@ def test_dashboard_cell_has_kind_and_group_controls(window):
         for kind in ("Bode", "Noise", "Spectrum"):
             cell.kind_combo.setCurrentText(kind)
             cell.redraw(*mp.data_snapshot())
+            cell.wait_idle()
             assert cell.canvas.figure.axes
 
         # A dashboard saved before the rename must still open.
@@ -561,25 +567,39 @@ def test_description_field_round_trips_through_the_datasheet(window, tmp_path, m
     assert "description" not in yaml.safe_load(ds.read_text(encoding="utf-8"))
 
 
-def test_reports_dialog_round_trips_through_the_datasheet(window, tmp_path, monkeypatch):
-    """Build a reports: block from scratch in the GUI and read it back."""
+def _form_editor(window, tmp_path, monkeypatch, text, name="d.yaml"):
+    """Open *text* in the window's editor the way the user does (Form view)."""
+    from chipify import settings
+
+    monkeypatch.setattr(settings, "IN_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "OUT_DIR", str(tmp_path / "out"))
+    ds = tmp_path / name
+    ds.write_text(text, encoding="utf-8")
+    window.set_active_datasheet(name)
+    assert window.editor_tab.current_yaml_path == str(ds)
+    return window.editor_tab, ds
+
+
+def test_reports_tab_round_trips_through_the_datasheet(window, tmp_path, monkeypatch):
+    """Build a reports: block from scratch in the Reports tab and read it back."""
     import yaml
-    from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
     from chipify.util import Stimuli
 
-    editor, ds = _open_editor_on(window, tmp_path, monkeypatch, _DATASHEET)
-    dlg = ReportsDialog(editor, window.app_state, editor)
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    panel = editor.reports_panel
 
     # Names come from the datasheet even though no simulation has ever run —
     # a reports: block must be buildable before the first run.
-    assert dlg._choices.measurements == ["gain", "pm"]
-    assert dlg._choices.sweeps == ["temp"]
+    assert panel._choices.measurements == ["gain", "pm"]
+    assert panel._choices.sweeps == ["temp"]
 
-    dlg._add_plot()                       # defaults to scatter
-    dlg._fields["y"].setCurrentText("pm")
-    dlg.format_checks["png"].setChecked(True)
-    dlg.chk_pdf.setChecked(True)
-    assert dlg._write()
+    panel._add_plot()                       # defaults to scatter
+    panel._fields["y"].setCurrentText("pm")
+    panel.format_checks["png"].setChecked(True)
+    panel.chk_pdf.setChecked(True)
+    # The block belongs to the datasheet: the edit is unsaved until Save.
+    assert editor.has_unsaved_changes()
+    assert editor._save()
 
     block = yaml.safe_load(ds.read_text(encoding="utf-8"))
     assert set(block) == {"parameters", "tests", "reports"}   # nothing clobbered
@@ -591,84 +611,146 @@ def test_reports_dialog_round_trips_through_the_datasheet(window, tmp_path, monk
     assert Stimuli(str(ds)).reports.plots[0].options["y"] == "pm"
 
     # Reopening shows what was saved.
-    editor.current_yaml_data = block
-    assert len(ReportsDialog(editor, window.app_state, editor)._config.plots) == 1
+    window.set_active_datasheet("d.yaml")
+    assert len(editor.reports_panel._config.plots) == 1
+    assert not editor.has_unsaved_changes()
 
 
-def test_reports_dialog_sets_plots_per_page(window, tmp_path, monkeypatch):
+def test_reports_tab_edits_are_saved_before_a_run(window, tmp_path, monkeypatch):
     import yaml
-    from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    editor.reports_panel.chk_pdf.setChecked(True)
+    assert editor.autosave_for_run(editor.current_yaml_path)
+    assert yaml.safe_load(ds.read_text(encoding="utf-8"))["reports"] == {"pdf": True}
+
+
+def test_reports_tab_sets_plots_per_page(window, tmp_path, monkeypatch):
+    import yaml
     from chipify.util import Stimuli
 
-    editor, ds = _open_editor_on(window, tmp_path, monkeypatch, _DATASHEET)
-    dlg = ReportsDialog(editor, window.app_state, editor)
-    assert dlg.per_page_combo.currentText() == "1"
-    dlg._add_plot()
-    dlg.chk_pdf.setChecked(True)
-    dlg.per_page_combo.setCurrentText("2")
-    assert dlg._write()
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    panel = editor.reports_panel
+    assert panel.per_page_combo.currentText() == "1"
+    panel._add_plot()
+    panel.chk_pdf.setChecked(True)
+    panel.per_page_combo.setCurrentText("2")
+    assert editor._save()
     assert yaml.safe_load(ds.read_text(encoding="utf-8"))["reports"]["plots_per_page"] == 2
     assert Stimuli(str(ds)).reports.plots_per_page == 2
-    reopened = ReportsDialog(editor, window.app_state, editor)
-    assert reopened.per_page_combo.currentText() == "2"
+    window.set_active_datasheet("d.yaml")
+    assert editor.reports_panel.per_page_combo.currentText() == "2"
 
 
-def test_reports_dialog_shown_defaults_are_the_stored_ones(window, tmp_path, monkeypatch):
+def test_reports_tab_shown_defaults_are_the_stored_ones(window, tmp_path, monkeypatch):
     """A combo shows its first item; an untouched field must still be recorded.
 
-    Otherwise the dialog would display `param: gain` and save a histogram with
+    Otherwise the tab would display `param: gain` and save a histogram with
     no `param` at all, which the schema then rejects on the next load.
     """
-    from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    panel = editor.reports_panel
+    panel._add_plot()
+    panel._on_type_changed("histogram")
 
-    editor, _ = _open_editor_on(window, tmp_path, monkeypatch, _DATASHEET)
-    dlg = ReportsDialog(editor, window.app_state, editor)
-    dlg._add_plot()
-    dlg._on_type_changed("histogram")
-
-    spec = dlg._current()
-    assert spec.options["param"] == dlg._fields["param"].currentText()
+    spec = panel._current()
+    assert spec.options["param"] == panel._fields["param"].currentText()
     assert spec.options["param"] in ("gain", "pm")
+    plot = editor.current_yaml_data["reports"]["plots"][0]
+    assert plot["param"] == spec.options["param"]
 
 
-def test_reports_dialog_offers_the_spectrum_windows(window, tmp_path, monkeypatch):
+def test_looking_at_a_report_plot_does_not_edit_the_datasheet(window, tmp_path, monkeypatch):
+    """Filling in the values the combos show is the panel's business only."""
+    # pdf: false is a value the panel would write differently (it omits it).
+    text = (_DATASHEET + "reports:  # figures\n  pdf: false\n  plots:\n"
+            "    - {type: histogram, param: gain}\n")
+    # Another datasheet first, so that loading this one changes the tab's
+    # widgets (the PDF box is unticked), which must not count as an edit.
+    _form_editor(window, tmp_path, monkeypatch, _DATASHEET + "reports:\n  pdf: true\n",
+                 name="other.yaml")
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, text)
+    before = ds.read_bytes()
+    editor.sections.setCurrentWidget(editor.reports_panel)
+    editor.reports_panel.plot_list.setCurrentRow(0)
+    assert editor.reports_panel._current().options.get("fit")   # filled in the panel
+    assert not editor.has_unsaved_changes()
+    assert editor.autosave_for_run(editor.current_yaml_path)
+    assert ds.read_bytes() == before
+    # Loading the tab wrote nothing into the document, so Save keeps the text.
+    assert editor._save()
+    assert ds.read_text(encoding="utf-8") == text
+
+
+def test_reports_tab_offers_names_defined_in_the_other_tabs(window, tmp_path, monkeypatch):
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    editor.test_vars[0]["values"][0]["alias"]._w.setText("gain_ol")
+    editor.sections.setCurrentWidget(editor.reports_panel)
+    measurements = editor.reports_panel._choices.measurements
+    assert "gain_ol" in measurements and "gain" not in measurements
+
+
+def test_reports_tab_offers_the_spectrum_windows(window, tmp_path, monkeypatch):
     """The window field is a choice of the plotter's own windows, stored as shown."""
     import yaml
     from chipify import spectrum
-    from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
     from chipify.util import Stimuli
 
-    editor, ds = _open_editor_on(window, tmp_path, monkeypatch, _DATASHEET)
-    dlg = ReportsDialog(editor, window.app_state, editor)
-    dlg._add_plot()
-    dlg._on_type_changed("spectrum")
-    combo = dlg._fields["window"]
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    panel = editor.reports_panel
+    panel._add_plot()
+    panel._on_type_changed("spectrum")
+    combo = panel._fields["window"]
     assert [combo.itemText(i) for i in range(combo.count())] == list(spectrum.WINDOWS)
-    assert dlg._current().options["window"] == spectrum.DEFAULT_WINDOW
+    assert panel._current().options["window"] == spectrum.DEFAULT_WINDOW
 
     combo.setCurrentText("rectangular")
-    dlg.format_checks["png"].setChecked(True)
-    assert dlg._write()
+    panel.format_checks["png"].setChecked(True)
+    assert editor._save()
     plot = yaml.safe_load(ds.read_text(encoding="utf-8"))["reports"]["plots"][0]
     assert plot["type"] == "spectrum" and plot["window"] == "rectangular"
     assert Stimuli(str(ds)).reports.plots[0].options["window"] == "rectangular"
 
 
-def test_reports_dialog_clearing_removes_the_block(window, tmp_path, monkeypatch):
-    """Emptying the dialog deletes the key rather than leaving an empty husk."""
+def test_reports_tab_clearing_removes_the_block(window, tmp_path, monkeypatch):
+    """Emptying the tab deletes the key rather than leaving an empty husk."""
     import yaml
-    from chipify.gui_qt.widgets.reports_dialog import ReportsDialog
 
-    editor, ds = _open_editor_on(
+    editor, ds = _form_editor(
         window, tmp_path, monkeypatch,
         "parameters:\n  temp: [27]\ntests:\n  tb:\n    gain: {min: 1}\n"
         "reports:\n  pdf: true\n")
-
-    dlg = ReportsDialog(editor, window.app_state, editor)
-    assert dlg._config.pdf
-    dlg.chk_pdf.setChecked(False)
-    assert dlg._write()
+    panel = editor.reports_panel
+    assert panel._config.pdf
+    panel.chk_pdf.setChecked(False)
+    assert editor._save()
     assert "reports" not in yaml.safe_load(ds.read_text(encoding="utf-8"))
+
+
+def test_reports_tab_shows_an_unreadable_block_instead_of_a_dialog(window, tmp_path, monkeypatch):
+    text = _DATASHEET + "reports:\n  plots:\n    - {type: nonsense}\n"
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, text)
+    panel = editor.reports_panel
+    assert panel.message.isVisibleTo(panel)
+    assert "could not be read" in panel.message.text()
+    assert not editor.has_unsaved_changes()
+
+
+def test_generate_now_renders_the_block_just_saved(window, tmp_path, monkeypatch):
+    """The loaded run keeps the block it was parsed with; Generate now must
+    render the one the tab just saved."""
+    from chipify.util import Stimuli
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    window.app_state.current_df = _sample_df()
+    window.app_state.current_stim = Stimuli(str(ds))   # parsed before the edit
+    rendered = {}
+    monkeypatch.setattr(window, "_run_report_job",
+                        lambda config=None, **_k: rendered.setdefault("config", config))
+    editor.reports_panel.chk_pdf.setChecked(True)
+    editor.reports_panel._generate_now()
+    assert rendered["config"].pdf is True
+    assert not editor.has_unsaved_changes()
 
 
 def _editor_with_equations(window, tmp_path, monkeypatch, body):
@@ -1831,8 +1913,9 @@ def test_plots_tab_hover_names_the_run_under_the_cursor(window, tmp_path):
 
     pt = window.plots_tab
     pt.signal_list.clearSelection()
-    pt.signal_list.findItems("v(out)", Qt.MatchExactly)[0].setSelected(True)
+    pt.signal_list.findItems("v(out)", Qt.MatchExactly, 0)[0].setSelected(True)
     pt._redraw()
+    pt.wait_idle()
     assert pt._hover_state is not None and pt._hover_state.line_map
 
     ax = pt.canvas.figure.axes[0]
@@ -1844,6 +1927,7 @@ def test_plots_tab_hover_names_the_run_under_the_cursor(window, tmp_path):
 
     # A redraw drops the tooltip rather than leaving it over erased curves.
     pt._redraw()
+    pt.wait_idle()
     assert pt._hover._bubble.annot is None
 
 
@@ -1858,11 +1942,13 @@ def test_dashboard_cell_hovers_curves_and_points_in_the_right_mode(window, tmp_p
         cell = mp._cells[0]
         cell.mode_combo.setCurrentText("Plots")
         cell.redraw(*mp.data_snapshot())
+        cell.wait_idle()
         assert cell._curve_state() is not None
         assert cell._hover_state() is None          # scatter manager stands down
 
         cell.mode_combo.setCurrentText("Scatter Plot")
         cell.redraw(*mp.data_snapshot())
+        cell.wait_idle()
         assert cell._curve_state() is None          # curve manager stands down
     finally:
         mp.close()
@@ -1928,6 +2014,7 @@ def _cell_scatter(window, x="gain", y="bw", group="None"):
                          (cell.group_combo, group)):
         _select(combo, value)
     cell.redraw(*_snapshot(window))
+    cell.wait_idle()
     return cell
 
 
@@ -2007,10 +2094,13 @@ def test_scatter_tex_export_is_the_same_file_from_both_windows(window, tmp_path,
     finally:
         cell.deleteLater()
 
-    # The other Analytics modes have no pgfplots generator yet.
-    _select(at.mode_combo, "Correlation Heatmap")
-    at._apply_mode_visibility()
-    assert not at.btn_latex.isEnabled()
+    # Every Analytics mode exports TeX now, the distribution plugins included.
+    for mode in ("Corner Yield Matrix", "Correlation Heatmap", "Sensitivity (Tornado)",
+                 "Fail Breakdown (Pie Chart)", "QQ Plot (Normality)",
+                 "ECDF + Spec Limits", "Yield vs Spec Curve"):
+        _select(at.mode_combo, mode)
+        at._apply_mode_visibility()
+        assert at.btn_latex.isEnabled(), mode
 
 
 def _ac_results(tmp_path):
@@ -2073,6 +2163,7 @@ def test_grouped_bode_tex_is_grouped_and_the_same_from_both_windows(
     pt._on_kind_change()
     _select(pt.group_combo, "temp")
     pt._redraw()
+    pt.wait_idle()
     tab_legend = _legend(pt.canvas)
     assert tab_legend == ["temp=-40", "temp=27", "temp=100"]
     pt._export_latex()
@@ -2090,8 +2181,10 @@ def test_grouped_bode_tex_is_grouped_and_the_same_from_both_windows(
         cell._apply_mode_visibility()
         cell.kind_combo.setCurrentText("Bode")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.group_combo, "temp")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         assert _legend(cell.canvas) == tab_legend
         cell._export_latex()
         assert (tex.read_text(encoding="utf-8"),
@@ -2111,15 +2204,14 @@ def test_grouped_histogram_tex_is_grouped_and_the_same_from_both_windows(
                          (h.fit_combo, "Gauss (Normal)"), (h.bins_combo, "Auto")):
         _select(combo, value)
     h._redraw()
-    # The figure's legend also lists the spec limits, which the .tex lacks.
-    tab_groups = [t.get_text().split(" ")[0] for t in _legend_texts(h.canvas)
-                  if t.get_text().startswith("temp=")]
-    assert tab_groups == ["temp=-40", "temp=27", "temp=85"]
+    # The legend lists the groups, then the spec limits — in the .tex too.
+    tab_legend = [t.get_text().split(" ")[0] for t in _legend_texts(h.canvas)]
+    assert tab_legend == ["temp=-40", "temp=27", "temp=85", "Min", "Max"]
     h._export_latex()
     tex = tmp_path / "latex" / "gain_plot.tex"
     csv = tex.with_name("gain_plot.csv")
     from_tab = (tex.read_text(encoding="utf-8"), csv.read_text(encoding="utf-8"))
-    assert [e.split(" ")[0] for e in _tex_legend(from_tab[0])] == tab_groups
+    assert [e.split(" ")[0] for e in _tex_legend(from_tab[0])] == tab_legend
     tex.unlink()
     csv.unlink()
 
@@ -2128,6 +2220,7 @@ def test_grouped_histogram_tex_is_grouped_and_the_same_from_both_windows(
         _select(cell.mode_combo, "Histogram")
         cell._apply_mode_visibility()
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         for combo, value in ((cell.param_combo, "gain"), (cell.group_combo, "temp"),
                              (cell.dist_combo, "Gauss (Normal)"),
                              (cell.bins_combo, "Auto")):
@@ -2158,23 +2251,27 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
     window.show_results(df, stim, switch_tab=False)
     cell = PlotCell(window.app_state, window.plot_theme, lambda _c: None)
     try:
-        # TeX exactly where the matching main-window tab has it.
+        # TeX exactly where the matching main-window tab has it: everywhere.
         for mode, enabled in (("Histogram", True), ("Scatter Plot", True),
-                              ("Corner Yield Matrix", False),
-                              ("Correlation Heatmap", False),
-                              ("Sensitivity (Tornado)", False),
-                              ("Fail Breakdown (Pie Chart)", False),
+                              ("Corner Yield Matrix", True),
+                              ("Correlation Heatmap", True),
+                              ("Sensitivity (Tornado)", True),
+                              ("Fail Breakdown (Pie Chart)", True),
+                              ("QQ Plot (Normality)", True),
                               ("Plots", True)):
             _select(cell.mode_combo, mode)
             cell._apply_mode_visibility()
             assert cell.act_latex.isEnabled() is enabled, mode
         cell.kind_combo.setCurrentText("Spectrum")       # as in the Plots tab
-        assert not cell.act_latex.isEnabled()
+        assert cell.act_latex.isEnabled()
+        assert cell.window_combo.isVisibleTo(cell)      # the FFT window, as there
         cell.kind_combo.setCurrentText("Transient")
         assert cell.act_latex.isEnabled()
+        assert not cell.window_combo.isVisibleTo(cell)
 
         # Plots cell: the transient overlay through the Plots tab's exporter.
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         cell._export_latex()
         assert (tmp_path / "latex" / "transient_plot.tex").exists()
 
@@ -2182,6 +2279,7 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
         _select(cell.mode_combo, "Histogram")
         cell._apply_mode_visibility()
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.param_combo, "gain")
         cell._export_latex()
         assert (tmp_path / "latex" / "gain_plot.tex").exists()
@@ -2193,14 +2291,15 @@ def test_dashboard_cell_offers_the_main_windows_exports(window, tmp_path,
             staticmethod(lambda *a, **k: (str(out), "SVG (*.svg)")),
         )
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         cell._export()
         assert out.exists() and out.stat().st_size > 0
     finally:
         cell.deleteLater()
 
 
-def test_reports_dialog_offers_scalar_equations_before_the_first_run():
-    from chipify.gui_qt.widgets.reports_dialog import _Choices
+def test_reports_tab_offers_scalar_equations_before_the_first_run():
+    from chipify.gui_qt.widgets.reports_panel import _Choices
     choices = _Choices(None, _EqSweepStim())
     assert "gain2" in choices.columns
 
@@ -2221,6 +2320,7 @@ def test_corner_yield_axes_are_the_swept_inputs_in_both_windows(window):
             _select(cell.mode_combo, mode)
             cell._apply_mode_visibility()
             cell.redraw(*_snapshot(window))
+            cell.wait_idle()
             assert _items(cell.x_combo) == _items(at.x_combo), mode
             assert _items(cell.y_combo) == _items(at.y_combo), mode
             if mode == "Corner Yield Matrix":
@@ -2255,17 +2355,28 @@ def test_editor_noise_row_loads_and_saves_noise_signals(qt_app, tmp_path, monkey
         win.set_active_datasheet("demo.yaml")
         ed = win.editor_tab
         (tb,) = ed.test_vars
-        noise = tb["analysis_signals"]["noise_signals"]
-        assert noise.get() == "onoise_spectrum"
-        # The key is the Noise row, not a measurement row.
+        (noise,) = tb["signal_rows"]
+        assert (noise["kind"].get(), noise["signal"].get()) == (
+            "noise_signals", "onoise_spectrum")
+        # The key is a Noise signal row, not a measurement row.
         assert [v["name"].get() for v in tb["values"]] == ["onoise_tot"]
-        noise._w.setText("onoise_spectrum, inoise_spectrum")
+        _add_signal_button(ed).click()
+        added = tb["signal_rows"][-1]
+        added["kind"]._w.setCurrentIndex(added["kind"]._w.findData("noise_signals"))
+        added["signal"]._w.setText("inoise_spectrum")
         ed._save()
         reloaded = _yaml.safe_load(ds.read_text())
         assert reloaded["tests"]["rc"]["noise_signals"] == [
             "onoise_spectrum", "inoise_spectrum"]
     finally:
         win.close()
+
+
+def _add_signal_button(editor, index: int = 0):
+    """The *index*-th testbench card's "+ Add Signal" button."""
+    from PySide6.QtWidgets import QPushButton
+    buttons = [b for b in editor.findChildren(QPushButton) if b.text() == "+ Add Signal"]
+    return buttons[index]
 
 
 def _noise_results(tmp_path):
@@ -2314,13 +2425,13 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
     pt._on_kind_change()
     assert pt.btn_latex.isEnabled()
     assert not pt.window_combo.isVisible()
-    items = [pt.signal_list.item(i).text() for i in range(pt.signal_list.count())]
+    items = [i.text(0) for i in pt._signal_items()]
     assert items == ["onoise_spectrum", "inoise_spectrum"]
-    for i in range(pt.signal_list.count()):
-        pt.signal_list.item(i).setSelected(pt.signal_list.item(i).text()
-                                           == "onoise_spectrum")
+    for item in pt._signal_items():
+        item.setSelected(item.text(0) == "onoise_spectrum")
     _select(pt.group_combo, "temp")
     pt._redraw()
+    pt.wait_idle()
     ax = pt.canvas.figure.axes[0]
     assert (ax.get_xscale(), ax.get_yscale()) == ("log", "log")
     tab_legend = _legend(pt.canvas)
@@ -2340,14 +2451,17 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
         cell._apply_mode_visibility()
         cell.kind_combo.setCurrentText("Noise")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         # The cell offers the noise signals, not the transient ones.
         assert [cell.tran_signal_combo.itemText(i)
                 for i in range(cell.tran_signal_combo.count())] == [
             "All Signals", "onoise_spectrum", "inoise_spectrum"]
         _select(cell.tran_signal_combo, "onoise_spectrum")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         _select(cell.group_combo, "temp")
         cell.redraw(*_snapshot(window))
+        cell.wait_idle()
         assert cell._latex_available()
         assert cell.canvas.figure.axes[0].get_yscale() == "log"
         assert _legend(cell.canvas) == tab_legend
@@ -2356,3 +2470,307 @@ def test_noise_view_is_log_log_and_exports_the_same_tex_from_both_windows(
                 csv.read_text(encoding="utf-8")) == from_tab
     finally:
         cell.deleteLater()
+
+
+# ── Datasheet editor tabs ─────────────────────────────────────────────────────
+
+def test_editor_has_one_tab_per_part_of_the_datasheet(window):
+    ed = window.editor_tab
+    assert [ed.sections.tabText(i) for i in range(ed.sections.count())] == [
+        "Sweep Parameters", "Testbenches", "Equations", "Reports"]
+    assert ed.sections.widget(2) is ed.equations_panel is window.equations_tab
+    assert ed.sections.widget(3) is ed.reports_panel
+    assert not hasattr(ed, "btn_reports")   # the Reports… dialog became the tab
+
+
+_EVERY_FORM = (
+    "# sweep\n"
+    "parameters:\n"
+    "  temp: [-40, 27, 125]  # C\n"
+    "  seed: range(10)\n"
+    "  vdd: linspace(1.62, 1.98, 3)\n"
+    "  fin: logspace(3, 6, 4)\n"
+    "  W: {role: design, from: 1.0e-6, to: 5.0e-6, step: 1.0e-6}\n"
+    "  corner: [tt, ss]\n"
+    "  cload: [1.0e-14, 5.0e-14]\n"
+    "tests:\n"
+    "  tb:\n"
+    "    gain: {min: 9, max: 11, alias: gain_ol}\n"
+    "    transient_signals: [v(out), {signal: v(in), alias: vin}]\n"
+)
+
+
+def test_every_parameter_form_loads_into_its_row_and_stays_unedited(
+        window, tmp_path, monkeypatch):
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _EVERY_FORM)
+    rows = {r.name(): r.form() for r in editor.param_rows}
+    assert {n: (f.kind, f.role) for n, f in rows.items()} == {
+        "temp": ("List", "condition"), "seed": ("Step", "condition"),
+        "vdd": ("Linear", "condition"), "fin": ("Logarithmic", "condition"),
+        "W": ("Step", "design"), "corner": ("List", "condition"),
+        "cload": ("List", "condition"),
+    }
+    assert rows["fin"].start == "1000" and rows["fin"].stop == "1000000"
+    assert "7,200 cases = temp 3 × seed 10" in editor.case_count_label.text()
+    # Nothing was edited, so nothing is unsaved and a run rewrites nothing.
+    before = ds.read_bytes()
+    assert not editor.has_unsaved_changes()
+    assert editor.autosave_for_run(editor.current_yaml_path)
+    assert ds.read_bytes() == before
+    # Save without edits keeps the text (and its comments): the form's data
+    # equals the file's, so the file is not re-dumped.
+    assert editor._save()
+    assert ds.read_text(encoding="utf-8") == _EVERY_FORM
+    # A Form -> Raw -> Form round trip keeps every row as it was.
+    editor.mode_combo.setCurrentText("Raw YAML")
+    editor._on_mode_change()
+    editor.mode_combo.setCurrentText("Form View")
+    editor._on_mode_change()
+    assert {r.name(): r.form() for r in editor.param_rows} == rows
+    assert not editor.has_unsaved_changes()
+
+
+def test_a_step_row_writes_an_inclusive_range(window, tmp_path, monkeypatch):
+    import yaml
+    from chipify.util import Stimuli
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    row.type_combo.setCurrentText("Step")
+    assert row.fields.currentIndex() == 1
+    assert row.step_edit.isVisibleTo(row.fields) and not row.points_edit.isVisibleTo(row.fields)
+    row.from_edit.setText("-40")
+    row.to_edit.setText("120")
+    row.step_edit.setText("40")
+    assert row.count_label.text() == "5 values: -40 … 120"
+    assert editor.case_count_label.text() == "5 cases"
+    assert editor._save()
+    assert yaml.safe_load(ds.read_text(encoding="utf-8"))["parameters"]["temp"] == {
+        "from": -40, "to": 120, "step": 40}
+    assert Stimuli(str(ds)).params["temp"] == [-40, 0, 40, 80, 120]
+
+
+def test_a_type_switch_and_back_keeps_the_values(window, tmp_path, monkeypatch):
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    row.type_combo.setCurrentText("Linear")
+    assert row.points_edit.isVisibleTo(row.fields) and not row.step_edit.isVisibleTo(row.fields)
+    row.type_combo.setCurrentText("List")
+    assert row.get() == [-40, 27, 100]
+    assert not editor.has_unsaved_changes()
+
+
+def test_a_logarithmic_row_takes_values_not_exponents(window, tmp_path, monkeypatch):
+    import yaml
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    row.type_combo.setCurrentText("Logarithmic")
+    row.from_edit.setText("1e3")
+    row.to_edit.setText("1e6")
+    row.points_edit.setText("4")
+    assert row.count_label.text() == "4 values: 1000 … 1e+06"
+    assert editor._save()
+    assert yaml.safe_load(ds.read_text(encoding="utf-8"))["parameters"]["temp"] == {
+        "from": 1000.0, "to": 1000000.0, "points": 4, "scale": "log"}
+
+
+def test_list_values_are_one_field_each(window, tmp_path, monkeypatch):
+    import yaml
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    assert row.value_list.values() == ["-40", "27", "100"]
+    row.value_list.add_value("125")
+    row.value_list.remove_value(0)
+    assert editor.case_count_label.text() == "3 cases"
+    assert editor._save()
+    assert yaml.safe_load(ds.read_text(encoding="utf-8"))["parameters"]["temp"] == [27, 100, 125]
+    assert "temp: [27, 100, 125]" in ds.read_text(encoding="utf-8")
+
+
+def test_text_values_need_no_quotes(window, tmp_path, monkeypatch):
+    from chipify.util import Stimuli
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    for field in list(row.value_list.fields):
+        field.setText("")
+    row.value_list.fields[0].setText("tt")
+    row.value_list.fields[1].setText("ff")
+    assert row.get() == ["tt", "ff"]
+    assert editor._save()
+    assert Stimuli(str(ds)).params["temp"] == ["tt", "ff"]
+
+
+def test_marking_a_design_parameter_writes_its_role(window, tmp_path, monkeypatch):
+    from chipify.util import Stimuli
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    row.role_combo.setCurrentText("Design parameter")
+    assert editor.has_unsaved_changes()
+    assert editor._save()
+    assert "temp: {role: design, values: [-40, 27, 100]}" in ds.read_text(encoding="utf-8")
+    assert Stimuli(str(ds)).design_params == ["temp"]
+
+
+def test_an_invalid_range_is_flagged_in_the_row(window, tmp_path, monkeypatch):
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    (row,) = editor.param_rows
+    row.type_combo.setCurrentText("Step")
+    row.from_edit.setText("0")
+    row.to_edit.setText("1")
+    row.step_edit.setText("0")
+    assert row.count_label.text() == "⚠ step must not be 0."
+    assert editor.case_count_label.text().startswith("Fix the parameters")
+    row.step_edit.setText("abc")
+    assert "border" in row.step_edit.styleSheet()
+    row.step_edit.setText("0.5")
+    assert row.step_edit.styleSheet() == ""
+    assert row.count_label.text() == "3 values: 0 … 1"
+
+
+def test_add_parameter_picks_a_free_name(window, tmp_path, monkeypatch):
+    editor, _ = _form_editor(window, tmp_path, monkeypatch, _DATASHEET)
+    editor._action_add_param()
+    editor._action_add_param()
+    assert [r.name() for r in editor.param_rows] == ["temp", "new_param", "new_param_1"]
+
+
+def test_captured_signals_and_measurements_take_an_alias(window, tmp_path, monkeypatch):
+    import yaml
+    from chipify.util import Stimuli
+
+    editor, ds = _form_editor(window, tmp_path, monkeypatch, _EVERY_FORM)
+    (tb,) = editor.test_vars
+    assert [(r["kind"].get(), r["signal"].get(), r["alias"].get())
+            for r in tb["signal_rows"]] == [
+        ("transient_signals", "v(out)", ""), ("transient_signals", "v(in)", "vin")]
+    assert [(v["name"].get(), v["alias"].get()) for v in tb["values"]] == [("gain", "gain_ol")]
+
+    _add_signal_button(editor).click()
+    added = tb["signal_rows"][-1]
+    added["kind"]._w.setCurrentIndex(added["kind"]._w.findData("ac_signals"))
+    assert "v(out)" in added["signal"]._w.placeholderText()
+    added["signal"]._w.setText("v(out)")
+    added["alias"]._w.setText("vout")
+    tb["signal_rows"][0]["delete_button"].click()
+    tb["values"][0]["alias"]._w.setText("")
+    assert editor._save()
+
+    saved = yaml.safe_load(ds.read_text(encoding="utf-8"))["tests"]["tb"]
+    assert saved["transient_signals"] == [{"signal": "v(in)", "alias": "vin"}]
+    assert saved["ac_signals"] == [{"signal": "v(out)", "alias": "vout"}]
+    assert "alias" not in saved["gain"]
+    (test,) = Stimuli(str(ds)).tests
+    assert [(a.kind, a.signals, a.sources) for a in test.analyses] == [
+        ("transient", ["vin"], ["v(in)"]), ("ac", ["vout"], ["v(out)"])]
+
+
+def test_measurement_bounds_are_wide_enough_for_their_values(window, tmp_path, monkeypatch):
+    """Fixed 80 px fields cut values such as -1.2345e-12 off."""
+    editor, _ = _form_editor(window, tmp_path, monkeypatch,
+                             _DATASHEET.replace("{min: 9, max: 11}", "{min: -1.2345e-12}"))
+    field = editor.test_vars[0]["values"][0]["vmin"]._w
+    assert field.minimumWidth() >= field.fontMetrics().horizontalAdvance("-1.2345e-12")
+
+
+# ── Measurements tab: design points ───────────────────────────────────────────
+
+#: The Status column of the PARAMETER RESULTS table.
+_STATUS_COL_INDEX = 10
+
+
+def _design_point_results(tmp_path):
+    import yaml as _yaml
+    from chipify.schema import validate_datasheet
+
+    stim = validate_datasheet(_yaml.safe_load(
+        "parameters:\n  temp: [-40, 27]\n  W: {role: design, values: [2.0e-6, 1.0e-6]}\n"
+        "tests:\n  tb:\n    gain: {min: 9, max: 11}\n"))
+    stim.yaml_path = str(tmp_path / "dp.yaml")
+    df = pd.DataFrame({
+        "temp": [-40, 27, -40, 27], "W": [2e-6, 2e-6, 1e-6, 1e-6],
+        "run_id": ["0", "1", "2", "3"], "sim_error": ["None"] * 4,
+        "tb__error": ["None"] * 4,
+        "tb_overall_pass": [True, True, True, False],
+        "gain": [10.0, 10.4, 9.0, 12.0], "gain_pass": [True, True, True, False],
+    })
+    return df, stim
+
+
+def test_measurements_tab_shows_yield_per_design_point(window, tmp_path):
+    tab = window.measurements_tab
+    df, stim = _design_point_results(tmp_path)
+    tab.refresh(df, stim)
+    assert tab.points_tree.isVisibleTo(tab) and tab.point_combo.isVisibleTo(tab)
+    header = [tab.points_tree.headerItem().text(i)
+              for i in range(tab.points_tree.columnCount())]
+    assert header == ["W", "Runs", "Passed", "Yield", "Min Cpk", "Status"]
+    rows = [[tab.points_tree.topLevelItem(r).text(c) for c in range(6)]
+            for r in range(tab.points_tree.topLevelItemCount())]
+    assert rows[0][:4] == ["2e-06", "2", "2", "★ 100.0 %"]
+    assert rows[1][:4] == ["1e-06", "2", "1", "50.0 %"] and rows[1][5] == "FAIL"
+    assert [tab.point_combo.itemText(i) for i in range(tab.point_combo.count())] == [
+        "All runs", "W=2e-06", "W=1e-06"]
+
+
+def test_a_design_point_narrows_every_table_below(window, tmp_path):
+    tab = window.measurements_tab
+    df, stim = _design_point_results(tmp_path)
+    window.app_state.current_df, window.app_state.current_stim = df, stim
+    tab.refresh(df, stim)
+    assert tab.tree.topLevelItem(0).text(_STATUS_COL_INDEX) == "FAIL"   # pooled
+
+    tab._on_point_clicked(tab.points_tree.topLevelItem(0))
+    QApplication.processEvents()            # the selector's handler is deferred
+    assert tab.point_combo.currentText() == "W=2e-06"
+    assert tab.tree.topLevelItem(0).text(_STATUS_COL_INDEX) == "PASS"
+    assert tab.status_label.text().startswith("Design point W=2e-06")
+    assert "2/2 valid runs" in tab.status_label.text()
+
+    # A refresh (a live chunk) keeps the point; another datasheet resets it.
+    tab.refresh(df, stim)
+    assert tab.point_combo.currentText() == "W=2e-06"
+    stim.yaml_path = str(tmp_path / "other.yaml")
+    tab.refresh(df, stim)
+    assert tab.point_combo.currentText() == "All runs"
+
+
+def test_a_selected_design_point_keeps_the_datasheet_order(window, tmp_path):
+    """Qt sorted a dict stored as item data: W=…, L=… came back as L=…, W=…."""
+    import yaml as _yaml
+    from chipify.schema import validate_datasheet
+
+    stim = validate_datasheet(_yaml.safe_load(
+        "parameters:\n  W: {role: design, values: [1, 2]}\n"
+        "  L: {role: design, values: [3]}\ntests:\n  tb:\n    gain: {min: 9}\n"))
+    stim.yaml_path = str(tmp_path / "wl.yaml")
+    df = pd.DataFrame({"W": [1, 2], "L": [3, 3], "run_id": ["0", "1"],
+                       "sim_error": ["None"] * 2, "tb__error": ["None"] * 2,
+                       "tb_overall_pass": [True, True], "gain": [10.0, 11.0],
+                       "gain_pass": [True, True]})
+    window.app_state.current_df, window.app_state.current_stim = df, stim
+    tab = window.measurements_tab
+    tab.refresh(df, stim)
+    tab.point_combo.setCurrentIndex(2)
+    QApplication.processEvents()
+    assert tab.point_combo.currentText() == "W=2, L=3"
+    assert tab.status_label.text().startswith("Design point W=2, L=3")
+    assert tab._point == {"W": 2, "L": 3} and list(tab._point) == ["W", "L"]
+
+
+def test_measurements_tab_without_design_parameters_looks_as_before(window):
+    tab = window.measurements_tab
+    tab.refresh(_sample_df(), _FakeStim())
+    assert not tab.points_tree.isVisibleTo(tab)
+    assert not tab.point_combo.isVisibleTo(tab)
+
+
+def test_measurements_tab_does_not_pile_up_errors_on_refresh(window):
+    """The error table was never cleared: every refresh appended it again."""
+    tab = window.measurements_tab
+    for _ in range(3):
+        tab.refresh(_sample_df(), _FakeStim())
+    assert tab.error_tree.topLevelItemCount() == 1   # "No simulation errors."

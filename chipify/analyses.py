@@ -19,6 +19,10 @@ Each subclass knows:
 
 Per-run CSV layout
 ------------------
+The ``<sig>`` columns carry chipify's names (``Analysis.signals``: the
+datasheet's ``alias:`` when one is set); the capture lines ask the engine for
+the testbench's names (``Analysis.sources``).
+
   transient: ``time, <sig0>, <sig1>, ...``                  (real)
   dc:        ``sweep, <sig0>, <sig1>, ...``                 (real)
   ac:        ``frequency, <sig0>_mag, <sig0>_phase, ...``   (linear V, degrees)
@@ -61,6 +65,25 @@ def _sanitise_vec_name(name: str) -> str:
     return _RE_SANITISE.sub("_", name).strip("_") or "x"
 
 
+_RE_NODE_VOLTAGE = re.compile(r"""^\s*v\(\s*["']?([^()\s,"']+)["']?\s*\)\s*$""", re.IGNORECASE)
+
+
+def net_of(signal: str) -> str | None:
+    """The net of a signal written ``v(net)``, None for any other form."""
+    m = _RE_NODE_VOLTAGE.match(signal)
+    return m.group(1) if m else None
+
+
+def ngspice_vector(signal: str) -> str:
+    """*signal* as ngspice commands accept it.
+
+    ``v(d[3])`` is a syntax error in ``wrdata`` and ``v(d<1>)`` a redirection;
+    the quoted net name works for both, also in ``save`` and ``mag()``.
+    """
+    net = net_of(signal)
+    return f'"{net}"' if net and re.search(r"[\[\]<>]", net) else signal
+
+
 def _read_tab(tab_path: str) -> pd.DataFrame | None:
     """Read a whitespace-separated .tab file. Returns None on empty / parse error."""
     try:
@@ -98,6 +121,10 @@ def _lookup_signal(bucket: dict, name: str) -> np.ndarray | None:
         f"v({name_lc})",
         f"i({name_lc})",
     )
+    net = net_of(name_lc)
+    if net:
+        # ngspice's spelling: v(x1.tail) is x1:tail in a VACASK .raw.
+        candidates += (net, net.replace(".", ":"))
     for c in candidates:
         if c in bucket:
             return bucket[c]
@@ -142,8 +169,17 @@ class Analysis(ABC):
     x_axis_label: str = ""
     csv_x_col: str = ""
 
-    def __init__(self, signals: list[str]) -> None:
+    def __init__(self, signals: list[str], sources: list[str] | None = None) -> None:
+        # chipify's names for the signals (the datasheet's ``alias:`` when one
+        # is set): the per-run CSV columns, which plots, transient equations
+        # and reports read.
         self.signals = list(signals)
+        # The testbench's names (``v(out)``): what the engine captures. Only
+        # the capture reads them.
+        self.sources = list(sources) if sources is not None else list(self.signals)
+        if len(self.sources) != len(self.signals):
+            raise ValueError(
+                f"{len(self.signals)} signal name(s) for {len(self.sources)} source(s)")
 
     @abstractmethod
     def ngspice_inject(self) -> str:
@@ -180,7 +216,7 @@ class TransientAnalysis(Analysis):
         return "tran_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.signals)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot tran1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
@@ -193,7 +229,7 @@ class TransientAnalysis(Analysis):
         if x_vec is None:
             return
         y_vecs = [np.asarray(v, dtype=float).real
-                  for v in _lookup_signals(bucket, self.signals)]
+                  for v in _lookup_signals(bucket, self.sources)]
         _write_tab_columns(out_path, x_vec, y_vecs)
 
     def persist_to_csv(self, src_tab: str, dest_csv: str) -> None:
@@ -237,7 +273,7 @@ class DCSweepAnalysis(Analysis):
         return "dc_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.signals)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot dc1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
@@ -248,7 +284,7 @@ class DCSweepAnalysis(Analysis):
         if x_vec is None:
             return
         y_vecs = [np.asarray(v, dtype=float).real
-                  for v in _lookup_signals(bucket, self.signals)]
+                  for v in _lookup_signals(bucket, self.sources)]
         _write_tab_columns(out_path, x_vec, y_vecs)
 
     persist_to_csv = TransientAnalysis.persist_to_csv  # same layout / handling
@@ -270,12 +306,13 @@ class ACAnalysis(Analysis):
         # tab file's column order is known.
         lines: list[str] = ["setplot ac1"]
         let_names: list[str] = []
-        for sig in self.signals:
+        for sig in self.sources:
             safe = _sanitise_vec_name(sig)
+            vec = ngspice_vector(sig)
             mag_v = f"_ac_mag_{safe}"
             ph_v = f"_ac_phase_{safe}"
-            lines.append(f"let {mag_v} = mag({sig})")
-            lines.append(f"let {ph_v} = (180/pi)*ph({sig})")
+            lines.append(f"let {mag_v} = mag({vec})")
+            lines.append(f"let {ph_v} = (180/pi)*ph({vec})")
             let_names.extend([mag_v, ph_v])
         lines.append(f"wrdata {{{{ {self.jinja_var()} }}}} " + " ".join(let_names))
         return "\n".join(lines)
@@ -292,7 +329,7 @@ class ACAnalysis(Analysis):
             return
         x_arr = np.asarray(x_vec, dtype=float).real
         y_vecs: list[np.ndarray] = []
-        for v in _lookup_signals(bucket, self.signals):
+        for v in _lookup_signals(bucket, self.sources):
             z = np.asarray(v, dtype=complex)
             y_vecs.append(np.abs(z))
             y_vecs.append(np.degrees(np.angle(z)))
@@ -363,7 +400,7 @@ class NoiseAnalysis(Analysis):
         return "noise_out_path"
 
     def ngspice_inject(self) -> str:
-        sigs = " ".join(self.signals)
+        sigs = " ".join(ngspice_vector(s) for s in self.sources)
         return (
             "setplot noise1\n"
             f"wrdata {{{{ {self.jinja_var()} }}}} {sigs}"
@@ -380,7 +417,7 @@ class NoiseAnalysis(Analysis):
         # Verilog-A noise source may report a negative density to mark a sign
         # change of its modulation.
         y_vecs = [np.sqrt(np.abs(np.asarray(v)))
-                  for v in _lookup_signals(bucket, self.signals)]
+                  for v in _lookup_signals(bucket, self.sources)]
         _write_tab_columns(out_path, x_arr, y_vecs)
 
     persist_to_csv = TransientAnalysis.persist_to_csv  # same layout / handling

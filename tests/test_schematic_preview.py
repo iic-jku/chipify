@@ -134,8 +134,10 @@ def test_render_svg_exports_per_colour_scheme(_project, monkeypatch) -> None:
         seen.append((Path(out), dark))
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"<svg dark=%d/>" % dark)
+        return (0.0, 0.0, 10.0, 7.0)
     monkeypatch.setattr(svc._xs, "export_svg", _export)
-    assert svc.render_svg(top, dark=True) == b"<svg dark=1/>"
-    assert svc.render_svg(top, dark=False) == b"<svg dark=0/>"
+    area = (0.0, 0.0, 10.0, 7.0)
+    assert svc.render_svg(top, dark=True) == svc.Picture(b"<svg dark=1/>", area)
+    assert svc.render_svg(top, dark=False) == svc.Picture(b"<svg dark=0/>", area)
     assert seen[0][0] != seen[1][0]
     assert all(p.parent == svc.preview_dir() for p, _ in seen)

@@ -8,37 +8,28 @@ files from a starter template.
 """
 from __future__ import annotations
 
+import ast
+import math
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import yaml
+
+from chipify.schema import (
+    ROLE_CONDITION,
+    ROLE_DESIGN,
+    SchemaError,
+    _parse_range_dsl,
+    expand_parameter,
+)
+from chipify.uikit.widgets.yaml_dumper import FlowDict
 
 _RE_BAD_FILENAME = re.compile(r'[\\/:*?"<>|]+')
 
 
-# ── Parameter display helpers ─────────────────────────────────────────────────
-
-def gui_repr_param(x: Any) -> str:
-    """
-    Return a user-facing string representation of a parameter value.
-
-    - Strings that look like DSL calls or plain numbers are left as-is.
-    - Other strings are wrapped in single quotes.
-    - Numbers use compact %g formatting (1000000.0 → 1e+06).
-    - Everything else uses ``str()``.
-    """
-    if isinstance(x, str):
-        stripped = x.strip()
-        # DSL call (range/linspace/logspace) or numpy expression
-        if stripped.startswith(("range(", "linspace(", "logspace(", "np.")):
-            return stripped
-        # Plain numeric string
-        if stripped.replace(".", "", 1).replace("-", "", 1).isdigit():
-            return stripped
-        return f"'{stripped}'"
-    if isinstance(x, (int, float)) and not isinstance(x, bool):
-        return f"{x:g}"
-    return str(x)
-
+# ── Display helpers ───────────────────────────────────────────────────────────
 
 def fmt_bound(v: Any) -> str:
     """Format a measurement bound for an entry field: compact for numbers."""
@@ -47,6 +38,183 @@ def fmt_bound(v: Any) -> str:
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return f"{v:g}"
     return str(v)
+
+
+# ── Parameter rows (Sweep Parameters tab) ─────────────────────────────────────
+
+#: Types a parameter row offers. ``Expression`` is not among them: it only
+#: shows a stored value no other type can, such as a broken range DSL string,
+#: so that loading a datasheet never loses what it says.
+PARAM_LIST = "List"
+PARAM_STEP = "Step"
+PARAM_LINEAR = "Linear"
+PARAM_LOG = "Logarithmic"
+PARAM_EXPRESSION = "Expression"
+PARAM_TYPES = (PARAM_LIST, PARAM_STEP, PARAM_LINEAR, PARAM_LOG)
+
+
+@dataclass
+class ParamForm:
+    """One sweep parameter as the editor's row shows it: role, type, field texts.
+
+    Only the fields of ``kind`` matter; the others keep whatever the row's
+    hidden fields hold, so switching the type and back restores them.
+    """
+    role: str = ROLE_CONDITION
+    kind: str = PARAM_LIST
+    values: list[str] = field(default_factory=list)  # List: one text per value
+    start: str = ""   # Step / Linear / Logarithmic: from
+    stop: str = ""    # … to
+    step: str = ""    # Step
+    points: str = ""  # Linear / Logarithmic
+    text: str = ""    # Expression: the stored value as text
+
+
+def fmt_field(value: Any) -> str:
+    """A YAML scalar as the text of one editor field.
+
+    Floats use ``repr`` (the shortest text that reads back as the same float),
+    not ``%g``: a row whose ``to`` is edited must not round its ``from``.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return repr(value)
+    return str(value)
+
+
+def parse_field_value(text: str) -> Any:
+    """One field's text as a YAML value: int, finite float, bool, else text.
+
+    The user never types quotes: ``tt`` is the text 'tt', ``1e-6`` the number.
+    """
+    text = text.strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        number = float(text)
+    except ValueError:
+        number = math.nan
+    if math.isfinite(number):
+        return number
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    return text
+
+
+def _dsl_form(text: str) -> ParamForm:
+    """A range-DSL string as the row type that sweeps the same values."""
+    try:
+        values = _parse_range_dsl(text)
+    except ValueError:
+        return ParamForm(kind=PARAM_EXPRESSION, text=text)
+    call = ast.parse(text, mode="eval").body
+    assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    args = [ast.literal_eval(a) for a in call.args]
+    if call.func.id == "range":
+        if not values:
+            return ParamForm(kind=PARAM_EXPRESSION, text=text)
+        step = values[1] - values[0] if len(values) > 1 else (args[2] if len(args) > 2 else 1)
+        return ParamForm(kind=PARAM_STEP, start=fmt_field(values[0]),
+                         stop=fmt_field(values[-1]), step=fmt_field(step))
+    if call.func.id == "linspace":
+        return ParamForm(kind=PARAM_LINEAR, start=fmt_field(args[0]),
+                         stop=fmt_field(args[1]), points=fmt_field(args[2]))
+    # logspace takes exponents; the row shows the values they stand for.
+    return ParamForm(kind=PARAM_LOG, start=fmt_field(10 ** args[0]),
+                     stop=fmt_field(10 ** args[1]), points=fmt_field(args[2]))
+
+
+def _values_form(body: Any) -> ParamForm:
+    """A plain parameter value (list, DSL string or scalar) as a row."""
+    if isinstance(body, list):
+        return ParamForm(values=[fmt_field(x) for x in body])
+    if isinstance(body, str):
+        stripped = body.strip()
+        if stripped and stripped[0].isalpha() and "(" in stripped:
+            return _dsl_form(stripped)
+        return ParamForm(values=[body])
+    if body is None:
+        return ParamForm()
+    return ParamForm(values=[fmt_field(body)])
+
+
+def _yaml_text(value: Any) -> str:
+    return yaml.safe_dump(value, default_flow_style=True, width=10_000).strip()
+
+
+def param_form_from_yaml(raw: Any) -> ParamForm:
+    """A ``parameters:`` entry as the row that shows it.
+
+    ``range(…)`` becomes Step (to = its last value), ``linspace`` Linear,
+    ``logspace(a, b, n)`` Logarithmic from 10^a to 10^b. A value no type can
+    show (a broken DSL string or mapping) becomes Expression with its text.
+    """
+    if not isinstance(raw, dict):
+        return _values_form(raw)
+    try:
+        _, role = expand_parameter("parameter", raw)
+    except SchemaError:
+        bad_role = str(raw.get("role") or "").strip().lower()
+        return ParamForm(role=ROLE_DESIGN if bad_role == ROLE_DESIGN else ROLE_CONDITION,
+                         kind=PARAM_EXPRESSION, text=_yaml_text(raw))
+    if "step" in raw:
+        form = ParamForm(kind=PARAM_STEP, start=fmt_field(raw["from"]),
+                         stop=fmt_field(raw["to"]), step=fmt_field(raw["step"]))
+    elif "points" in raw:
+        log = str(raw.get("scale") or "lin").strip().lower() == "log"
+        form = ParamForm(kind=PARAM_LOG if log else PARAM_LINEAR,
+                         start=fmt_field(raw["from"]), stop=fmt_field(raw["to"]),
+                         points=fmt_field(raw["points"]))
+    else:
+        form = _values_form(raw.get("values"))
+    form.role = role
+    return form
+
+
+def _with_role(value: Any, role: str) -> Any:
+    """*value* written for *role*: a design parameter needs the mapping form."""
+    if isinstance(value, dict):
+        rest = {k: v for k, v in value.items() if k != "role"}
+        return FlowDict({"role": ROLE_DESIGN, **rest} if role == ROLE_DESIGN else rest)
+    if role == ROLE_DESIGN:
+        return FlowDict({"role": ROLE_DESIGN, "values": value})
+    return value
+
+
+def param_form_to_yaml(form: ParamForm) -> Any:
+    """The ``parameters:`` value a row's fields stand for.
+
+    A condition with a List writes a plain list, exactly as before roles
+    existed; every other combination writes the inline mapping form.
+    """
+    if form.kind == PARAM_EXPRESSION:
+        text = form.text.strip()
+        value: Any = text
+        if text.startswith(("{", "[")):
+            try:
+                value = yaml.safe_load(text)
+            except yaml.YAMLError:
+                value = text
+        return _with_role(value, form.role)
+    if form.kind == PARAM_LIST:
+        values = [parse_field_value(t) for t in form.values if t.strip()]
+        return _with_role(values, form.role)
+    spec: dict[str, Any] = {
+        "from": parse_field_value(form.start),
+        "to": parse_field_value(form.stop),
+    }
+    if form.kind == PARAM_STEP:
+        spec["step"] = parse_field_value(form.step)
+    else:
+        spec["points"] = parse_field_value(form.points)
+        if form.kind == PARAM_LOG:
+            spec["scale"] = "log"
+    return _with_role(spec, form.role)
 
 
 # ── New-datasheet helpers ─────────────────────────────────────────────────────
@@ -58,8 +226,11 @@ def new_datasheet_template() -> str:
         "# documented template.\n"
         "\n"
         "# Each entry becomes a swept dimension. Values may be a list of\n"
-        "# discrete values or a range DSL string: range(N), linspace(a, b, N),\n"
-        "# logspace(a, b, N).\n"
+        "# discrete values, a range DSL string (range(N), linspace(a, b, N),\n"
+        "# logspace(a, b, N)) or a mapping such as {from: 1, to: 5, step: 1}\n"
+        "# (end included) or {from: 1.0e3, to: 1.0e6, points: 4, scale: log}.\n"
+        "# role: design marks a design parameter (a device's W or L): the\n"
+        "# yield is then reported per combination of the design parameters.\n"
         "parameters:\n"
         "  temp: [27]\n"
         "  seed: range(10)\n"
@@ -276,13 +447,16 @@ def sync_form_to_yaml(
     param_key, test_key:
         The YAML keys under which parameters / tests live.
     param_vars:
-        List of ``{"key": StringVar, "val": StringVar}`` dicts.
+        List of ``{"key": var, "value": var}`` dicts, where ``value.get()``
+        returns the parameter's YAML value (a row hands back the value it
+        was loaded with until its fields change).
     test_vars:
-        List of ``{"tb_name": StringVar, "values": [...], "tran_signals": StringVar}``
+        List of ``{"tb_name": var, "values": [...], "signal_rows": [...]}``
         dicts, in the same order as the testbench entries of *yaml_data*
-        (build_editor_ui builds them that way). Each ``values`` entry may
-        carry ``orig_name`` so renames can be tracked back to the original
-        spec dict.
+        (the editor builds them that way). Each ``values`` entry may carry
+        ``orig_name`` so renames can be tracked back to the original spec
+        dict, and an ``alias`` var. Each signal row is ``{"kind": var,
+        "signal": var, "alias": var}``, ``kind`` returning a ``*_signals`` key.
     QuotedString:
         The QuotedString subclass from yaml_dumper (passed to avoid circular imports).
 
@@ -298,29 +472,8 @@ def sync_form_to_yaml(
     yaml_data[param_key] = {}
     for p_dict in param_vars:
         k = p_dict["key"].get().strip()
-        v_str = p_dict["val"].get().strip()
-        if not k:
-            continue
-
-        # A DSL expression is a single value — never comma-split it
-        # (linspace/logspace contain commas inside the call).
-        if v_str.startswith(("range(", "linspace(", "logspace(", "np.")):
-            yaml_data[param_key][k] = v_str
-            continue
-
-        parsed_list: list[Any] = []
-        for x in v_str.split(","):
-            x = x.strip()
-            if not x:
-                continue
-            if (x.startswith("'") and x.endswith("'")) or (x.startswith('"') and x.endswith('"')):
-                parsed_list.append(QuotedString(x[1:-1]))
-            else:
-                try:
-                    parsed_list.append(float(x) if "." in x else int(x))
-                except ValueError:
-                    parsed_list.append(x)
-        yaml_data[param_key][k] = parsed_list
+        if k:
+            yaml_data[param_key][k] = p_dict["value"].get()
 
     # ── Tests (merge: preserve keys the form does not edit) ───────────────────
     old_tests_raw = yaml_data.get(test_key)
@@ -345,37 +498,29 @@ def sync_form_to_yaml(
             dict(orig_content) if isinstance(orig_content, dict) else {}
         )
 
-        # Analysis signal lists (transient / dc / ac / noise), one per
-        # ``analyses.SCHEMA_KEY_TO_CLASS`` key. The new ``analysis_signals``
-        # dict carries them all; ``tran_signals`` is the legacy alias still set
-        # by the form for back-compat. An emptied form field removes the
-        # corresponding key.
-        analysis_vars = t_dict.get("analysis_signals")
-        if isinstance(analysis_vars, dict):
+        # Captured signals: one form row per signal, each with its analysis
+        # (a ``SCHEMA_KEY_TO_CLASS`` key), grouped back into the per-analysis
+        # lists in row order. An entry is the testbench's signal, or
+        # ``{signal, alias}`` when chipify should call it something else. An
+        # analysis without rows loses its key.
+        signal_rows = t_dict.get("signal_rows")
+        if signal_rows is not None:
             from chipify.analyses import SCHEMA_KEY_TO_CLASS
-            for yaml_key in SCHEMA_KEY_TO_CLASS:
-                var = analysis_vars.get(yaml_key)
-                if var is None:
+            grouped: dict[str, list[Any]] = {key: [] for key in SCHEMA_KEY_TO_CLASS}
+            for row in signal_rows:
+                signal = row["signal"].get().strip()
+                kind = row["kind"].get()
+                if not signal or kind not in grouped:
                     continue
-                raw = var.get().strip()
-                signals = [s.strip()
-                           for s in raw.replace(",", " ").split()
-                           if s.strip()]
-                if signals:
-                    tb_content[yaml_key] = signals
+                alias = row["alias"].get().strip() if "alias" in row else ""
+                grouped[kind].append(
+                    {"signal": signal, "alias": alias}
+                    if alias and alias != signal else signal)
+            for yaml_key, entries in grouped.items():
+                if entries:
+                    tb_content[yaml_key] = entries
                 else:
                     tb_content.pop(yaml_key, None)
-        else:
-            tran_raw = t_dict.get("tran_signals")
-            if tran_raw is not None:
-                tran_str = tran_raw.get().strip()
-                tran_list = [s.strip()
-                             for s in tran_str.replace(",", " ").split()
-                             if s.strip()]
-                if tran_list:
-                    tb_content["transient_signals"] = tran_list
-                else:
-                    tb_content.pop("transient_signals", None)
 
         # Per-testbench simulator engine. An empty value means "use the global
         # default" — remove the key so the datasheet stays clean.
@@ -420,6 +565,12 @@ def sync_form_to_yaml(
                 else:
                     v_data.pop("unit", None)
                     v_data.pop("units", None)
+            if "alias" in v_dict:  # chipify's name for the testbench's result
+                alias = v_dict["alias"].get().strip()
+                if alias and alias != name:
+                    v_data["alias"] = alias
+                else:
+                    v_data.pop("alias", None)
             tb_content[name] = v_data
 
         yaml_data[test_key][tb_name] = tb_content
