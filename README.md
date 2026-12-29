@@ -119,7 +119,8 @@ chipify-cli -c my_design.yaml --markdown report.md
 Results are written to the output folder (`out/` by default), including
 `simulation_results.csv` and any generated reports. Every run is also kept in
 `history/` with a `.meta.json` sidecar recording what produced it (chipify
-version, the datasheet's hash and a copy of it, the settings and engines used).
+version, the PDK and its revision, the datasheet's hash and a copy of it, the
+settings and engines used).
 Run `chipify-cli --help` for the full list of options.
 
 In batch mode each datasheet gets its own folder, `out/<datasheet>/` (results,
@@ -172,6 +173,21 @@ the run's settings and keeps, in `out/debug/<datasheet>/case_<id>/`, each
 testbench's deck exactly as the simulator got it, the simulator's log and the
 captured waveforms; during a sweep these only exist as scratch files that the
 next case overwrites. Neither writes anything to `history/`.
+
+### Replaying a failing case
+
+After a run with failing cases the CLI lists their case numbers and prints the
+command that replays one of them, to be run in the project folder:
+
+```bash
+chipify-cli -c <out>/history/run_<ts>.datasheet.yaml --templates-dir <out>/history/run_<ts>_templates --case 72
+```
+
+It uses the datasheet and the netlists the run archived. A seed alone does not
+bring a mismatch case back once the schematic was edited: the simulator draws in
+the order of the netlist, so a moved device gets another device's draw. The PDK's
+models are not archived. The run's `.meta.json` names their revision
+(`pdk_revision`, from the file `COMMIT` or `SOURCES` in `$PDK_ROOT/$PDK`).
 
 ### Interrupted runs
 

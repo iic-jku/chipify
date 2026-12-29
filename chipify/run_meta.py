@@ -15,6 +15,8 @@ Schema (v1)
   "python":         "3.12.3",
   "ngspice":        "40",          // best-effort, "" if not found
   "git_commit":     "a1b2c3d",     // best-effort, "" if not in a repo
+  "pdk":            "ihp-sg13g2",  // $PDK, "" if not set
+  "pdk_revision":   "141fa84d...", // best-effort, "" if the PDK does not say
   "duration_s":     42.1,
   "total_runs":     500,
   "valid_runs":     497,
@@ -41,6 +43,7 @@ best-effort so older code loading new meta files does not crash.
 project chipify ran in, not of chipify itself: that is ``chipify`` and
 ``chipify_path``. ``settings`` holds the run's settings as its workers used
 them (``app_config.RUN_KEYS``, CLI overrides applied, ``auto`` values resolved).
+``pdk_revision`` is what the PDK folder says about itself (:func:`_pdk_revision`).
 
 ``analysis_dirs`` / ``tran_dir`` are stored relative to the run's output root
 (the folder holding ``history/``), so an ``out/`` folder that is moved or copied
@@ -116,6 +119,26 @@ def _git_commit() -> str:
         return result.stdout.strip()
     except Exception:
         return ""
+
+
+def _pdk_revision() -> str:
+    """The revision the PDK in ``$PDK_ROOT/$PDK`` was installed from.
+
+    Installed PDKs carry it as a file: ``COMMIT`` (IHP, the bare hash) or
+    ``SOURCES`` (open_pdks: one ``<name> <hash>`` line per source).
+    """
+    root, pdk = os.environ.get("PDK_ROOT", ""), os.environ.get("PDK", "")
+    if not (root and pdk):
+        return ""
+    for name in ("COMMIT", "SOURCES"):
+        try:
+            text = (Path(root) / pdk / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines:
+            return ", ".join(lines)
+    return ""
 
 
 def _chipify_install() -> tuple[str, str]:
@@ -209,6 +232,8 @@ def write_meta(
         "ngspice": _ngspice_version(),
         "vacask": _vacask_version(),
         "git_commit": _git_commit(),
+        "pdk": os.environ.get("PDK", ""),
+        "pdk_revision": _pdk_revision(),
         "duration_s": duration_s,
         "total_runs": total_runs,
         "valid_runs": valid_runs,

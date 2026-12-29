@@ -78,6 +78,36 @@ def test_the_windows_probe_never_starts_the_gui_ngspice(monkeypatch, console_bui
         assert calls == [["ngspice_con", "--version"]] and version == "ngspice-46"
 
 
+# ── The PDK and its revision ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize("files, expected", [
+    ({"COMMIT": "141fa84d\n"}, "141fa84d"),
+    ({"SOURCES": "\nopen_pdks 18519922\nmagic 8b6256e6\n"}, "open_pdks 18519922, magic 8b6256e6"),
+    ({"COMMIT": "141fa84d\n", "SOURCES": "TR-1um url 141fa84d\n"}, "141fa84d"),
+    ({}, ""),
+])
+def test_the_sidecar_names_the_pdk_revision(tmp_path, monkeypatch, files, expected) -> None:
+    pdk = tmp_path / "pdks" / "some-pdk"
+    pdk.mkdir(parents=True)
+    for name, text in files.items():
+        (pdk / name).write_text(text, encoding="utf-8")
+    monkeypatch.setenv("PDK_ROOT", str(tmp_path / "pdks"))
+    monkeypatch.setenv("PDK", "some-pdk")
+    csv = tmp_path / "run_20260611_120000.csv"
+    run_meta.write_meta(csv)
+    meta = run_meta.read_meta(csv)
+    assert (meta["pdk"], meta["pdk_revision"]) == ("some-pdk", expected)
+
+
+def test_without_a_pdk_the_sidecar_leaves_it_empty(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("PDK_ROOT", raising=False)
+    monkeypatch.delenv("PDK", raising=False)
+    csv = tmp_path / "run_20260611_120000.csv"
+    run_meta.write_meta(csv)
+    meta = run_meta.read_meta(csv)
+    assert (meta["pdk"], meta["pdk_revision"]) == ("", "")
+
+
 # ── Waveform directories: relative to the output root ─────────────────────────
 
 def _history_run(root, wave_kind="transient"):

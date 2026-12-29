@@ -600,6 +600,72 @@ def test_a_batch_that_ran_to_the_end_is_not_resumed(project, monkeypatch, capsys
     assert "Nothing to resume" in capsys.readouterr().out
 
 
+# ── Replaying a failing case ──────────────────────────────────────────────────
+
+def _failing_run(project, monkeypatch, capsys, results, *argv) -> str:
+    """Run alpha.yaml with *results* and archived netlists, return the output."""
+    from chipify import simulator
+
+    def run_sim(stim, **_kw):
+        for test in stim.tests:
+            test.engine = "ngspice"
+            test.template_str = "* {{ temp }}\n"
+        return results()
+
+    _single(project, monkeypatch)
+    monkeypatch.setattr(simulator, "run_sim", run_sim)
+    monkeypatch.setattr(sys, "argv", ["chipify-cli", "-c", "alpha.yaml", *argv])
+    cli.main()
+    return capsys.readouterr().out
+
+
+def _replay_args(out: str) -> list[str]:
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith("chipify-cli -c"))
+    return line.split()
+
+
+def test_a_failing_case_comes_with_its_replay_command(project, monkeypatch, capsys):
+    """The report named the seed of the outlier but not how to run it again."""
+    def last_two_fail():
+        df = _errored()
+        df.loc[1, ["gain", "gain_pass", "tb_overall_pass"]] = [12.0, False, False]
+        return df
+
+    out = _failing_run(project, monkeypatch, capsys, last_two_fail)
+    assert "2 failing case(s): 1, 2" in out
+    assert "(specification: > 11), case 000001" in out
+    args = _replay_args(out)
+    assert args[args.index("--case") + 1] == "1"
+    # The run's own files: an edited datasheet or schematic is another case.
+    snapshot = Path(args[args.index("-c") + 1])
+    templates = Path(args[args.index("--templates-dir") + 1])
+    assert snapshot.read_bytes() == (project["batch"] / "alpha.yaml").read_bytes()
+    assert snapshot.parent == templates.parent == (project["out"] / "history").resolve()
+    assert (templates / "tb.spice").exists()
+
+
+def test_the_replay_command_keeps_the_runs_engine_and_time_limit(
+        project, monkeypatch, capsys):
+    args = _replay_args(_failing_run(project, monkeypatch, capsys, _out_of_spec,
+                                     "--simulator", "ngspice", "--timeout", "90"))
+    assert args[args.index("--simulator") + 1] == "ngspice"
+    assert args[args.index("--timeout") + 1] == "90"
+
+
+def test_a_long_list_of_failing_cases_is_cut(project, monkeypatch, capsys):
+    def all_fail():
+        df = pd.concat([_out_of_spec().iloc[[0]]] * 12, ignore_index=True)
+        df["run_id"] = [f"{i:06d}" for i in range(12)]
+        return df
+
+    out = _failing_run(project, monkeypatch, capsys, all_fail)
+    assert "12 failing case(s): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more" in out
+
+
+def test_a_clean_run_prints_no_replay_command(project, monkeypatch, capsys):
+    assert "Replay" not in _failing_run(project, monkeypatch, capsys, _results)
+
+
 # ── --strict ──────────────────────────────────────────────────────────────────
 
 def _out_of_spec() -> pd.DataFrame:

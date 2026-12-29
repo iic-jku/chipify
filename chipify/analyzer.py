@@ -79,7 +79,8 @@ def print_summary(df, stim):
         print("-" * 85)
         for w in worst:
             print(f" [FAIL] {w.name}: {fmt(w.worst_val)} "
-                  f"(specification: {w.violation})")
+                  f"(specification: {w.violation})"
+                  + (f", case {w.run_id}" if w.run_id else ""))
             print("        Triggering parameters:")
             for key, val in w.conditions.items():
                 print(f"          |- {key:<15} : {val}")

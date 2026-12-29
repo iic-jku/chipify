@@ -286,6 +286,7 @@ class WorstCase:
     fail_n: int
     total: int
     conditions: dict[str, Any]
+    run_id: str = ""      # the run's case number, as ``--case`` takes it
 
 
 def worst_cases(
@@ -337,6 +338,7 @@ def worst_cases(
             out.append(WorstCase(
                 name=name, worst_val=float(worst_val), violation=violation,
                 fail_n=int(len(failed)), total=int(total), conditions=conditions,
+                run_id=str(worst_row.get("run_id", "")),
             ))
     return out
 

@@ -3,6 +3,8 @@ import argparse
 import fnmatch
 import math
 import os
+import shlex
+import subprocess
 import sys
 import json
 from pathlib import Path
@@ -190,6 +192,8 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
 
     df = _with_scalar_equations(df, stim)
     print_summary(df, stim)
+    _print_replay(df, saved, simulator_override=simulator_override,
+                  timeout=(overrides or {}).get("sim_timeout_sec"))
 
     summary = _json_summary(df, yaml_path.name, duration_s)
     summary["run"] = saved.history_csv.name if saved.history_csv else ""
@@ -201,6 +205,43 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
     if json_out:
         print(json.dumps(summary))
     return entry
+
+
+#: Most failing cases named after a run, the results CSV has them all.
+_MAX_NAMED_CASES = 10
+
+
+def _print_replay(df, saved, *, simulator_override: str | None = None,
+                  timeout: float | None = None) -> None:
+    """After a run with failing cases: the command that replays the first one.
+
+    It names the datasheet and the netlists the run archived, not today's: an
+    edited sweep gives a case number to another case, and a netlist with its
+    devices in another order gives a seed's mismatch draws to other devices.
+    """
+    from chipify import data_loader as _dl
+    from chipify import run_store
+
+    df = _dl.prepare_results(df)
+    failing = [int(run_id) for run_id in df.loc[~df["global_pass"].astype(bool), "run_id"]]
+    if not failing or not saved.history_csv or not saved.templates_dir:
+        return
+    snapshot = saved.history_csv.with_suffix(run_store.SNAPSHOT_SUFFIX)
+    if not snapshot.exists():
+        return
+    cmd = ["chipify-cli", "-c", str(snapshot.resolve()),
+           "--templates-dir", str(Path(saved.templates_dir).resolve())]
+    if simulator_override:
+        cmd += ["--simulator", simulator_override]
+    if timeout:
+        cmd += ["--timeout", f"{timeout:g}"]
+    cmd += ["--case", str(failing[0])]
+    named = ", ".join(str(k) for k in failing[:_MAX_NAMED_CASES])
+    more = len(failing) - _MAX_NAMED_CASES
+    print(f"[*] {len(failing)} failing case(s): {named}"
+          + (f" and {more} more" if more > 0 else ""))
+    print("    Replay one with the netlists and the datasheet of this run:")
+    print("    " + (subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)))
 
 
 def _report_unfinished(out_dir, yaml_path) -> None:
