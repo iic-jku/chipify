@@ -286,7 +286,7 @@ class WorstCase:
     fail_n: int
     total: int
     conditions: dict[str, Any]
-    run_id: str = ""      # the run's case number, as ``--case`` takes it
+    run_id: str = ""      # the row's run_id, "" if it has none
 
 
 def worst_cases(

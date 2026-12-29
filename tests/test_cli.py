@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -621,27 +622,58 @@ def _failing_run(project, monkeypatch, capsys, results, *argv) -> str:
 
 def _replay_args(out: str) -> list[str]:
     line = next(ln for ln in out.splitlines() if ln.strip().startswith("chipify-cli -c"))
-    return line.split()
+    return shlex.split(line)
 
 
-def test_a_failing_case_comes_with_its_replay_command(project, monkeypatch, capsys):
+@pytest.mark.parametrize("out_name", ["", "my out"])
+def test_a_failing_case_comes_with_its_replay_command(
+        project, monkeypatch, capsys, out_name):
     """The report named the seed of the outlier but not how to run it again."""
-    def last_two_fail():
-        df = _errored()
-        df.loc[1, ["gain", "gain_pass", "tb_overall_pass"]] = [12.0, False, False]
+    def three_fail():
+        df = pd.concat([_errored(), _out_of_spec().iloc[[0]]], ignore_index=True)
+        df["run_id"] = ["000003", "000005", "000007", "000009"]
+        df["gain"] = [10.0, 11.5, float("nan"), 12.0]
+        df.loc[[1, 3], ["gain_pass", "tb_overall_pass"]] = False
         return df
 
-    out = _failing_run(project, monkeypatch, capsys, last_two_fail)
-    assert "2 failing case(s): 1, 2" in out
-    assert "(specification: > 11), case 000001" in out
+    out_dir = project["root"] / out_name if out_name else project["out"]
+    out = _failing_run(project, monkeypatch, capsys, three_fail,
+                       *(["--out", str(out_dir)] if out_name else []))
+    assert "3 failing case(s): 5, 7, 9" in out
+    assert "(specification: > 11), case 9\n" in out
     args = _replay_args(out)
-    assert args[args.index("--case") + 1] == "1"
+    assert args[args.index("--case") + 1] == "5"
     # The run's own files: an edited datasheet or schematic is another case.
     snapshot = Path(args[args.index("-c") + 1])
     templates = Path(args[args.index("--templates-dir") + 1])
     assert snapshot.read_bytes() == (project["batch"] / "alpha.yaml").read_bytes()
-    assert snapshot.parent == templates.parent == (project["out"] / "history").resolve()
+    assert snapshot.parent == templates.parent == (out_dir / "history").resolve()
     assert (templates / "tb.spice").exists()
+    # The replay's files go next to the run's.
+    if out_name:
+        assert Path(args[args.index("--out") + 1]) == out_dir.resolve()
+    else:
+        assert "--out" not in args
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_the_replay_command_can_be_pasted(windows):
+    line = cli._shell_line(["chipify-cli", "-c", "C:/my out/a.yaml", "--case", "1"],
+                           windows=windows)
+    quote = '"' if windows else "'"
+    assert line == f"chipify-cli -c {quote}C:/my out/a.yaml{quote} --case 1"
+
+
+def test_a_run_without_archived_netlists_prints_no_replay_command(
+        project, monkeypatch, capsys):
+    """Its replay would take the netlists of today's schematic."""
+    from chipify import simulator
+
+    _single(project, monkeypatch)
+    monkeypatch.setattr(simulator, "run_sim", lambda *_a, **_k: _out_of_spec())
+    monkeypatch.setattr(sys, "argv", ["chipify-cli", "-c", "alpha.yaml"])
+    cli.main()
+    assert "Replay" not in capsys.readouterr().out
 
 
 def test_the_replay_command_keeps_the_runs_engine_and_time_limit(

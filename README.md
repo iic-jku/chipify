@@ -184,10 +184,13 @@ chipify-cli -c <out>/history/run_<ts>.datasheet.yaml --templates-dir <out>/histo
 ```
 
 It uses the datasheet and the netlists the run archived. A seed alone does not
-bring a mismatch case back once the schematic was edited: the simulator draws in
-the order of the netlist, so a moved device gets another device's draw. The PDK's
-models are not archived. The run's `.meta.json` names their revision
-(`pdk_revision`, from the file `COMMIT` or `SOURCES` in `$PDK_ROOT/$PDK`).
+bring a mismatch case back once the schematic was edited: ngspice draws in the
+order of the netlist, so a moved device gets another device's draw.
+
+Files a netlist includes by path are not archived, so the replay reads today's
+version of the PDK's models and of an extracted netlist. The run's `.meta.json`
+names the revision of the PDK (`pdk_revision`, from the file `COMMIT` or
+`SOURCES` in `$PDK_ROOT/$PDK`).
 
 ### Interrupted runs
 

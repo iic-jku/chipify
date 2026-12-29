@@ -211,6 +211,14 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
 _MAX_NAMED_CASES = 10
 
 
+def _shell_line(cmd: list[str], *, windows: bool = os.name == "nt") -> str:
+    """*cmd* as one line to paste into a shell.
+
+    On Windows with double quotes only: cmd, PowerShell and Git Bash read them.
+    """
+    return subprocess.list2cmdline(cmd) if windows else shlex.join(cmd)
+
+
 def _print_replay(df, saved, *, simulator_override: str | None = None,
                   timeout: float | None = None) -> None:
     """After a run with failing cases: the command that replays the first one.
@@ -229,8 +237,12 @@ def _print_replay(df, saved, *, simulator_override: str | None = None,
     snapshot = saved.history_csv.with_suffix(run_store.SNAPSHOT_SUFFIX)
     if not snapshot.exists():
         return
-    cmd = ["chipify-cli", "-c", str(snapshot.resolve()),
-           "--templates-dir", str(Path(saved.templates_dir).resolve())]
+    # Forward slashes: Git Bash drops the backslashes of an unquoted path.
+    cmd = ["chipify-cli", "-c", snapshot.resolve().as_posix(),
+           "--templates-dir", Path(saved.templates_dir).resolve().as_posix()]
+    run_dir = snapshot.resolve().parent.parent
+    if not run_dir.is_relative_to(Path(settings.OUT_DIR).resolve()):
+        cmd += ["--out", run_dir.as_posix()]    # the run had an --out of its own
     if simulator_override:
         cmd += ["--simulator", simulator_override]
     if timeout:
@@ -241,7 +253,7 @@ def _print_replay(df, saved, *, simulator_override: str | None = None,
     print(f"[*] {len(failing)} failing case(s): {named}"
           + (f" and {more} more" if more > 0 else ""))
     print("    Replay one with the netlists and the datasheet of this run:")
-    print("    " + (subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)))
+    print("    " + _shell_line(cmd))
 
 
 def _report_unfinished(out_dir, yaml_path) -> None:
