@@ -3,6 +3,8 @@ import argparse
 import fnmatch
 import math
 import os
+import re
+import shlex
 import sys
 import json
 from pathlib import Path
@@ -188,8 +190,11 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
     if saved.history_error:
         print(f"[!] Could not save history: {saved.history_error}")
 
+    # The limit its cases had: a resumed run took it over from its first part.
+    timeout = (df.attrs.get("run_settings") or overrides or {}).get("sim_timeout_sec")
     df = _with_scalar_equations(df, stim)
     print_summary(df, stim)
+    _print_replay(df, saved, simulator_override=simulator_override, timeout=timeout)
 
     summary = _json_summary(df, yaml_path.name, duration_s)
     summary["run"] = saved.history_csv.name if saved.history_csv else ""
@@ -201,6 +206,62 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
     if json_out:
         print(json.dumps(summary))
     return entry
+
+
+#: Most failing cases named after a run, the results CSV has them all.
+_MAX_NAMED_CASES = 10
+
+
+def _shell_line(cmd: list[str], *, windows: bool = os.name == "nt") -> str:
+    """*cmd* as one line to paste into a shell.
+
+    On Windows with double quotes only: cmd, PowerShell and Git Bash read them.
+    Not through subprocess.list2cmdline, which leaves ``&``, ``(`` and ``'``
+    without quotes.
+    """
+    if not windows:
+        return shlex.join(cmd)
+    return " ".join(arg if re.fullmatch(r"[\w:/.+=-]+", arg) else f'"{arg}"'
+                    for arg in cmd)
+
+
+def _print_replay(df, saved, *, simulator_override: str | None = None,
+                  timeout: float | None = None) -> None:
+    """After a run with failing cases: the command that replays the first one.
+
+    It names the datasheet and the netlists the run archived, not today's: an
+    edited sweep gives a case number to another case, and a netlist with its
+    devices in another order gives a seed's mismatch draws to other devices.
+    """
+    from chipify import data_loader as _dl
+    from chipify import run_store
+
+    df = _dl.prepare_results(df)
+    if df.empty:
+        return    # a sweep without cases: its results have no run_id column
+    failing = [int(run_id) for run_id in df.loc[~df["global_pass"].astype(bool), "run_id"]]
+    if not failing or not saved.history_csv or not saved.templates_dir:
+        return
+    snapshot = saved.history_csv.with_suffix(run_store.SNAPSHOT_SUFFIX)
+    if not snapshot.exists():
+        return
+    # Forward slashes: Git Bash drops the backslashes of an unquoted path.
+    cmd = ["chipify-cli", "-c", snapshot.resolve().as_posix(),
+           "--templates-dir", Path(saved.templates_dir).resolve().as_posix()]
+    run_dir = saved.latest_csv.resolve().parent
+    if run_dir != Path(settings.OUT_DIR).resolve():
+        cmd += ["--out", run_dir.as_posix()]    # the replay's files go next to the run's
+    if simulator_override:
+        cmd += ["--simulator", simulator_override]
+    if timeout:
+        cmd += ["--timeout", f"{timeout:g}"]
+    cmd += ["--case", str(failing[0])]
+    named = ", ".join(str(k) for k in failing[:_MAX_NAMED_CASES])
+    more = len(failing) - _MAX_NAMED_CASES
+    print(f"[*] {len(failing)} failing case(s): {named}"
+          + (f" and {more} more" if more > 0 else ""))
+    print("    Replay one with the netlists and the datasheet of this run:")
+    print("    " + _shell_line(cmd))
 
 
 def _report_unfinished(out_dir, yaml_path) -> None:

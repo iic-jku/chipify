@@ -119,7 +119,8 @@ chipify-cli -c my_design.yaml --markdown report.md
 Results are written to the output folder (`out/` by default), including
 `simulation_results.csv` and any generated reports. Every run is also kept in
 `history/` with a `.meta.json` sidecar recording what produced it (chipify
-version, the datasheet's hash and a copy of it, the settings and engines used).
+version, the PDK that `$PDK` selects and its revision, the datasheet's hash and
+a copy of it, the settings and engines used).
 Run `chipify-cli --help` for the full list of options.
 
 In batch mode each datasheet gets its own folder, `out/<datasheet>/` (results,
@@ -172,6 +173,32 @@ the run's settings and keeps, in `out/debug/<datasheet>/case_<id>/`, each
 testbench's deck exactly as the simulator got it, the simulator's log and the
 captured waveforms; during a sweep these only exist as scratch files that the
 next case overwrites. Neither writes anything to `history/`.
+
+### Replaying a failing case
+
+After a run with failing cases the CLI lists their case numbers and prints the
+command that replays one of them, to be run in the project folder:
+
+```bash
+chipify-cli -c <out>/history/run_<ts>.datasheet.yaml --templates-dir <out>/history/run_<ts>_templates --timeout 10 --case 72
+```
+
+It uses the datasheet and the netlists the run archived, and its time limit. To
+type it for an older run, give `<out>`, the output folder, as an absolute path:
+`-c` looks for a relative one in the input folder.
+
+A seed alone does not bring a mismatch case back once the schematic was edited:
+ngspice draws in the order of the netlist, so a moved device gets another
+device's draw. A case with seed 0 never comes back: ngspice rejects this seed
+and draws at random, so start seed sweeps at 1.
+
+Files a netlist includes are not archived, so the replay reads today's version
+of the PDK's models, of the model files in `work/` and of an extracted netlist.
+The run's `.meta.json` names the PDK that `$PDK` selected (`pdk`) and its
+revision (`pdk_revision`, from the file `COMMIT` or `SOURCES` in
+`$PDK_ROOT/$PDK`, empty for a git clone). A netlist that names its models by
+absolute path can use another PDK, and so can VACASK, which takes its models
+from the setting `vacask_pdk_dir`.
 
 ### Interrupted runs
 
@@ -248,7 +275,7 @@ YAML a parameter is a list, a single value, a range-DSL string, or a mapping:
 ```yaml
 parameters:
   temp: [-40, 27, 125]                                   # list
-  seed: range(100)                                       # range DSL
+  seed: range(1, 101)                                    # range DSL
   vdd:  {from: 1.62, to: 1.98, step: 0.18}               # step, end value included
   fin:  {from: 1.0e3, to: 1.0e6, points: 4, scale: log}  # points: lin (default) or log
   W_M1: {role: design, from: 1.0e-6, to: 5.0e-6, step: 1.0e-6}
