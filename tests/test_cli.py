@@ -625,7 +625,7 @@ def _replay_args(out: str) -> list[str]:
     return shlex.split(line)
 
 
-@pytest.mark.parametrize("out_name", ["", "my out"])
+@pytest.mark.parametrize("out_name", ["", "my out", "out/exp1"])
 def test_a_failing_case_comes_with_its_replay_command(
         project, monkeypatch, capsys, out_name):
     """The report named the seed of the outlier but not how to run it again."""
@@ -656,12 +656,24 @@ def test_a_failing_case_comes_with_its_replay_command(
         assert "--out" not in args
 
 
+def test_a_batch_prints_the_replay_command_of_each_datasheet(project, monkeypatch, capsys):
+    """Its files go to the datasheet's own folder, next to the run's."""
+    with pytest.raises(SystemExit):
+        _failing_run(project, monkeypatch, capsys, _out_of_spec,
+                     "--batch", str(project["batch"]))
+    commands = [shlex.split(ln) for ln in capsys.readouterr().out.splitlines()
+                if ln.strip().startswith("chipify-cli -c")]
+    assert [Path(args[args.index("--out") + 1]) for args in commands] == [
+        (project["out"] / name).resolve() for name in ("alpha", "beta")]
+
+
+@pytest.mark.parametrize("path", ["C:/my out/a.yaml", "C:/R&D/a.yaml",
+                                  "C:/run(1)/a.yaml", "C:/O'Brien/a.yaml"])
 @pytest.mark.parametrize("windows", [False, True])
-def test_the_replay_command_can_be_pasted(windows):
-    line = cli._shell_line(["chipify-cli", "-c", "C:/my out/a.yaml", "--case", "1"],
-                           windows=windows)
-    quote = '"' if windows else "'"
-    assert line == f"chipify-cli -c {quote}C:/my out/a.yaml{quote} --case 1"
+def test_the_replay_command_can_be_pasted(windows, path):
+    line = cli._shell_line(["chipify-cli", "-c", path, "--case", "1"], windows=windows)
+    quoted = f'"{path}"' if windows else shlex.quote(path)
+    assert line == f"chipify-cli -c {quoted} --case 1"
 
 
 def test_a_run_without_archived_netlists_prints_no_replay_command(
@@ -673,7 +685,8 @@ def test_a_run_without_archived_netlists_prints_no_replay_command(
     monkeypatch.setattr(simulator, "run_sim", lambda *_a, **_k: _out_of_spec())
     monkeypatch.setattr(sys, "argv", ["chipify-cli", "-c", "alpha.yaml"])
     cli.main()
-    assert "Replay" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Replay" not in out and "--case" not in out
 
 
 def test_the_replay_command_keeps_the_runs_engine_and_time_limit(
@@ -695,7 +708,8 @@ def test_a_long_list_of_failing_cases_is_cut(project, monkeypatch, capsys):
 
 
 def test_a_clean_run_prints_no_replay_command(project, monkeypatch, capsys):
-    assert "Replay" not in _failing_run(project, monkeypatch, capsys, _results)
+    out = _failing_run(project, monkeypatch, capsys, _results)
+    assert "Replay" not in out and "--case" not in out
 
 
 # ── --strict ──────────────────────────────────────────────────────────────────

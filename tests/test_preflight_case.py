@@ -8,6 +8,7 @@ it only in a scratch file that the next case overwrites.
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 
 simulator = pytest.importorskip("chipify.simulator")
 
-from chipify import app_config, cli, engines, settings  # noqa: E402
+from chipify import app_config, cli, engines, run_store, settings  # noqa: E402
 from chipify.util import Stimuli  # noqa: E402
 
 
@@ -170,6 +171,50 @@ def test_a_batch_smoke_test_runs_one_case_per_datasheet(project, monkeypatch, ca
     assert [(l["yaml"], l["ok"]) for l in lines] == [("broken.yaml", False),
                                                      ("good.yaml", True)]
     assert (project["out"] / "debug" / "good" / "case_000000" / "tb.spice").is_file()
+
+
+# ── the replay command a sweep prints ─────────────────────────────────────────
+
+def test_the_replay_command_of_a_resumed_run_brings_its_case_back(
+        project, monkeypatch, capsys):
+    """The case as the run had it, although the datasheet and the testbench were
+    edited since. The time limit is the one the run started with: --resume takes
+    it over, so it is in the run's record, not on the command line."""
+    datasheet = project["datasheets"] / "good.yaml"
+    datasheet.write_text(_GOOD.replace("min: 0", "max: 100"), encoding="utf-8")
+    stim = Stimuli(datasheet)
+    simulator.generate_templates(stim)
+    # Killed after its last case, before the results were saved.
+    journal = run_store.begin_run(
+        stim, project["out"], "20260101_000000", planned_runs=3, analysis_dirs={},
+        run_settings={"sim_timeout_sec": 90.0}, engines={"tb": "echo_case"})
+    journal.append([
+        {"run_id": f"{i:06d}", "temp": temp, "v": 2.0 * temp, "v_pass": temp < 50,
+         "sim_error": "None", "tb__error": "None", "tb_overall_pass": temp < 50}
+        for i, temp in enumerate([-40, 27, 100])])
+    journal.close()
+    _code, out = _cli(monkeypatch, capsys, "-c", "good.yaml", "--resume")
+    command = next(line for line in out.splitlines() if "--case" in line)
+
+    datasheet.write_text(_GOOD.replace("[-40, 27, 100]", "[1, 2, 3]"), encoding="utf-8")
+    monkeypatch.setattr(_EchoEngine, "generate_test_template",
+                        lambda *_args: "* temp={{ temp * 10 }}\n")
+    code, out = _cli(monkeypatch, capsys, *shlex.split(command)[1:])
+    assert code == 0
+    assert "temp=100" in out and "v = 200  FAIL" in out
+    [log] = project["out"].glob("debug/*/case_000002/tb.log")
+    assert log.read_text(encoding="utf-8") == "ran '* temp=100' within 90.0"
+
+
+def test_a_sweep_without_cases_ends_without_an_error(project, monkeypatch, capsys):
+    """Its results have no run_id column: the search for a case to replay ended
+    in a KeyError, before the JSON line and the reports."""
+    (project["datasheets"] / "good.yaml").write_text(
+        _GOOD.replace("[-40, 27, 100]", "[]"), encoding="utf-8")
+    code, out = _cli(monkeypatch, capsys, "-c", "good.yaml", "--json", "--strict")
+    assert code == cli.EXIT_SPEC_FAIL
+    assert json.loads([l for l in out.splitlines() if l.startswith("{")][-1])["total"] == 0
+    assert "--case" not in out
 
 
 @pytest.mark.parametrize("argv", [

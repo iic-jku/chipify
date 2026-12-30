@@ -3,8 +3,8 @@ import argparse
 import fnmatch
 import math
 import os
+import re
 import shlex
-import subprocess
 import sys
 import json
 from pathlib import Path
@@ -190,10 +190,11 @@ def _run_single(yaml_path: str | os.PathLike[str], *, json_out: bool = False,
     if saved.history_error:
         print(f"[!] Could not save history: {saved.history_error}")
 
+    # The limit its cases had: a resumed run took it over from its first part.
+    timeout = (df.attrs.get("run_settings") or overrides or {}).get("sim_timeout_sec")
     df = _with_scalar_equations(df, stim)
     print_summary(df, stim)
-    _print_replay(df, saved, simulator_override=simulator_override,
-                  timeout=(overrides or {}).get("sim_timeout_sec"))
+    _print_replay(df, saved, simulator_override=simulator_override, timeout=timeout)
 
     summary = _json_summary(df, yaml_path.name, duration_s)
     summary["run"] = saved.history_csv.name if saved.history_csv else ""
@@ -215,8 +216,13 @@ def _shell_line(cmd: list[str], *, windows: bool = os.name == "nt") -> str:
     """*cmd* as one line to paste into a shell.
 
     On Windows with double quotes only: cmd, PowerShell and Git Bash read them.
+    Not through subprocess.list2cmdline, which leaves ``&``, ``(`` and ``'``
+    without quotes.
     """
-    return subprocess.list2cmdline(cmd) if windows else shlex.join(cmd)
+    if not windows:
+        return shlex.join(cmd)
+    return " ".join(arg if re.fullmatch(r"[\w:/.+=-]+", arg) else f'"{arg}"'
+                    for arg in cmd)
 
 
 def _print_replay(df, saved, *, simulator_override: str | None = None,
@@ -231,6 +237,8 @@ def _print_replay(df, saved, *, simulator_override: str | None = None,
     from chipify import run_store
 
     df = _dl.prepare_results(df)
+    if df.empty:
+        return    # a sweep without cases: its results have no run_id column
     failing = [int(run_id) for run_id in df.loc[~df["global_pass"].astype(bool), "run_id"]]
     if not failing or not saved.history_csv or not saved.templates_dir:
         return
@@ -240,9 +248,9 @@ def _print_replay(df, saved, *, simulator_override: str | None = None,
     # Forward slashes: Git Bash drops the backslashes of an unquoted path.
     cmd = ["chipify-cli", "-c", snapshot.resolve().as_posix(),
            "--templates-dir", Path(saved.templates_dir).resolve().as_posix()]
-    run_dir = snapshot.resolve().parent.parent
-    if not run_dir.is_relative_to(Path(settings.OUT_DIR).resolve()):
-        cmd += ["--out", run_dir.as_posix()]    # the run had an --out of its own
+    run_dir = saved.latest_csv.resolve().parent
+    if run_dir != Path(settings.OUT_DIR).resolve():
+        cmd += ["--out", run_dir.as_posix()]    # the replay's files go next to the run's
     if simulator_override:
         cmd += ["--simulator", simulator_override]
     if timeout:

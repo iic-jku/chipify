@@ -157,11 +157,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   engines are in V/√Hz. The Datasheet Editor has a *Noise* row per testbench.
 - **The replay command of a failing case.** After a run with failing cases the CLI
   lists their case numbers and prints the `--case` command that replays the
-  first one with the datasheet and the netlists the run archived, so that a
-  mismatch case keeps its draws after the schematic was edited. The worst-case
-  analysis names the case number of each outlier.
-- The `.meta.json` sidecar records the PDK (`pdk`) and its revision
-  (`pdk_revision`), read from `COMMIT` or `SOURCES` in `$PDK_ROOT/$PDK`.
+  first one with the datasheet and the netlists the run archived and with its
+  time limit, so that a mismatch case keeps its draws after the schematic was
+  edited. The CLI's worst-case analysis names the case number of each outlier.
+- The `.meta.json` sidecar records the PDK that `$PDK` selects (`pdk`) and its
+  revision (`pdk_revision`), read from `COMMIT` or `SOURCES` in
+  `$PDK_ROOT/$PDK`.
 
 ### Changed
 - Above 200 curves an overlay's legend sits in the upper right instead of
